@@ -488,6 +488,11 @@ return [
     // nntmux_metric_cache_age_seconds so a reused body is never mistaken for a
     // fresh one. 0 recomputes on every scrape, as before.
     'metrics_render_cache_seconds' => max(0, (int) env('NNTMUX_METRICS_RENDER_CACHE_SECONDS', 60)),
+    // Seconds the exporter reuses slow-moving, expensive gauges (the srrdb
+    // predb_crcs counters: ~2.5 s of MariaDB per computation) independently of
+    // the render cache above. Blank env => default; 0 recomputes them on every
+    // render, as before.
+    'metrics_slow_gauge_cache_seconds' => filter_var(env('NNTMUX_METRICS_SLOW_GAUGE_CACHE_SECONDS'), FILTER_VALIDATE_INT, ['options' => ['default' => 900, 'min_range' => 0]]),
     'allow_large_cbp_fk_restore' => (bool) env('NNTMUX_ALLOW_LARGE_CBP_FK_RESTORE', false),
     'purge_inactive_users' => env('PURGE_INACTIVE_USERS', false),
     'purge_inactive_users_days' => env('PURGE_INACTIVE_USERS_DAYS', 180),

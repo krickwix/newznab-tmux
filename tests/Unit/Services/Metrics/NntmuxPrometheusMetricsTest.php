@@ -464,6 +464,90 @@ class NntmuxPrometheusMetricsTest extends TestCase
         $this->assertStringContainsString('nntmux_external_metadata_total{source="srrdb",state="predb_without_crc"} 1', $output);
     }
 
+    public function test_srrdb_counters_are_memoised_independently_of_the_render_cache(): void
+    {
+        config([
+            'nntmux.distributed_lock_store' => 'array',
+            'nntmux.metrics_slow_gauge_cache_seconds' => 900,
+        ]);
+        Cache::store('array')->flush();
+        $this->createSrrdbTables();
+
+        $first = $this->externalMetadataOutput();
+        self::assertStringContainsString('nntmux_external_metadata_total{source="srrdb",state="crc_rows"} 2', $first);
+        self::assertStringContainsString('nntmux_external_metadata_total{source="srrdb",state="predb_without_crc"} 1', $first);
+
+        // New rows land, but within the window neither count is re-queried.
+        DB::table('predb_crcs')->insert(['id' => 3, 'predb_id' => 2, 'crchash' => '01234567', 'filesize' => 1]);
+
+        $statements = [];
+        DB::listen(static function ($query) use (&$statements): void {
+            $statements[] = $query->sql;
+        });
+
+        $second = $this->externalMetadataOutput();
+
+        self::assertSame([], array_values(array_filter(
+            $statements,
+            static fn (string $sql): bool => str_contains(strtolower($sql), 'count('),
+        )), 'A memo hit must not re-run the predb_crcs counts.');
+        self::assertSame($first, $second, 'Metric names, labels and values are unchanged on a memo hit.');
+    }
+
+    public function test_srrdb_counters_are_recomputed_every_render_when_the_memo_is_off(): void
+    {
+        config([
+            'nntmux.distributed_lock_store' => 'array',
+            'nntmux.metrics_slow_gauge_cache_seconds' => 0,
+        ]);
+        Cache::store('array')->flush();
+        $this->createSrrdbTables();
+
+        $this->externalMetadataOutput();
+        DB::table('predb_crcs')->insert(['id' => 3, 'predb_id' => 2, 'crchash' => '01234567', 'filesize' => 1]);
+        $output = $this->externalMetadataOutput();
+
+        self::assertStringContainsString('nntmux_external_metadata_total{source="srrdb",state="crc_rows"} 3', $output);
+        self::assertStringContainsString('nntmux_external_metadata_total{source="srrdb",state="predb_without_crc"} 0', $output);
+    }
+
+    public function test_srrdb_counters_fail_open_when_the_memo_store_is_unavailable(): void
+    {
+        config([
+            'nntmux.distributed_lock_store' => 'missing-slow-gauge-store',
+            'nntmux.metrics_slow_gauge_cache_seconds' => 900,
+        ]);
+        $this->createSrrdbTables();
+
+        $output = $this->externalMetadataOutput();
+
+        self::assertStringContainsString('nntmux_external_metadata_total{source="srrdb",state="crc_rows"} 2', $output);
+        self::assertStringContainsString('nntmux_external_metadata_total{source="srrdb",state="predb_without_crc"} 1', $output);
+    }
+
+    private function createSrrdbTables(): void
+    {
+        DB::statement('CREATE TABLE predb (id INTEGER PRIMARY KEY, title VARCHAR(255) NOT NULL, source VARCHAR(255) NOT NULL)');
+        DB::statement('CREATE TABLE predb_crcs (id INTEGER PRIMARY KEY, predb_id INTEGER NOT NULL, crchash VARCHAR(8) NOT NULL, filesize INTEGER NOT NULL)');
+        DB::table('predb')->insert([
+            ['id' => 1, 'title' => 'Matched.Release-GRP', 'source' => 'srrdb'],
+            ['id' => 2, 'title' => 'Missing.Crc-GRP', 'source' => 'srrdb'],
+            ['id' => 3, 'title' => 'Other.Source-GRP', 'source' => 'xrel'],
+        ]);
+        DB::table('predb_crcs')->insert([
+            ['id' => 1, 'predb_id' => 1, 'crchash' => 'AABBCCDD', 'filesize' => 15000000],
+            ['id' => 2, 'predb_id' => 1, 'crchash' => 'EEFF0011', 'filesize' => 15000000],
+        ]);
+    }
+
+    private function externalMetadataOutput(): string
+    {
+        $metrics = new NntmuxPrometheusMetrics;
+        $method = (new ReflectionClass($metrics))->getMethod('externalMetadataMetrics');
+
+        return implode("\n", $method->invoke($metrics));
+    }
+
     public function test_collection_formation_metrics_expose_filecheck_and_pending_multifile_backlogs(): void
     {
         DB::statement('CREATE TABLE usenet_groups (
