@@ -51,12 +51,13 @@ class PipelineSnapshotRepository
                             INNER JOIN collections c ON c.groups_id = og.groups_id
                             INNER JOIN binaries b ON b.collections_id = c.id
                             WHERE c.filecheck IN (0, 1, 2, 15, 16) AND b.partcheck = 0) AS x) AS xb
-                CROSS JOIN (SELECT COALESCE(TIMESTAMPDIFF(SECOND, MIN(c.dateadded), NOW()), 0) AS oldest_binary_age
-                        FROM binaries b
-                        INNER JOIN collections c ON c.id = b.collections_id
+                CROSS JOIN (SELECT COALESCE(TIMESTAMPDIFF(SECOND, (SELECT c.dateadded
+                        FROM collections c FORCE INDEX (ix_collection_dateadded)
                         INNER JOIN usenet_groups g ON g.id = c.groups_id
-                        WHERE b.partcheck = 0 AND c.filecheck IN (0, 1, 2, 15, 16)
-                          AND (g.active = 1 OR g.backfill = 1)) AS oba) AS sb';
+                        WHERE c.dateadded IS NOT NULL AND c.filecheck IN (0, 1, 2, 15, 16)
+                          AND (g.active = 1 OR g.backfill = 1)
+                          AND (SELECT b.id FROM binaries b WHERE b.collections_id = c.id AND b.partcheck = 0 LIMIT 1) IS NOT NULL
+                        ORDER BY c.dateadded LIMIT 1), NOW()), 0) AS oldest_binary_age) AS oba) AS sb';
 
     private readonly BackfillTargetSelector $targets;
 
@@ -261,55 +262,36 @@ class PipelineSnapshotRepository
         //   while the orphan set is empty, which it is today. Folding it into
         //   the inactive-group branch as a LEFT JOIN instead made that branch
         //   drive from collections and cost 0.59 s against 0.22 s.
-        // - oldest_binary_age is deliberately the slow form: one pass over
-        //   binaries -> collections -> usenet_groups taking MIN(c.dateadded).
-        //   6.0-7.1 s at the incident's cardinality, against 0.04 s for the
-        //   ordered probes it replaces. That is the right trade here, and the
-        //   reason is the 2026-11-29 incident: the probe form wedged this
-        //   statement for 3,801 s, the orchestrator sat in capture() holding
-        //   the leader lock while its own lease expired, and every lane fell
-        //   back to its timer.
+        // - oldest_binary_age is one global walk of collections in dateadded
+        //   order (FORCE INDEX ix_collection_dateadded) that stops at the
+        //   first schedulable collection holding a pending binary, probed with
+        //   a correlated `(SELECT b.id ... LIMIT 1) IS NOT NULL`.
+        //   Measured on live 2026-12-13: 3.1 ms against 2.09 s for the
+        //   single-pass MIN over binaries -> collections -> usenet_groups it
+        //   replaces (an ALL scan of 796k binaries, 63% of the whole
+        //   snapshot), returning the identical dateadded.
         //
-        //   Why not a narrower fix. The incident has no established
-        //   mechanism, and that is the honest state rather than a gap waiting
-        //   to be filled. No plan exists for the hung statement: the slow log
-        //   was off, performance_schema statement history is off, and the
-        //   on-disk slow log's last entry predates the incident by twelve
-        //   hours with a 7.11 s maximum.
-        //
-        //   Two explanations were offered and both are dead. database's was a
-        //   semi-join materialization flip on the probe's EXISTS; they
-        //   retracted it themselves after finding their reproduction used
-        //   literal constants (groups_id = 111240 AND filecheck = 0) while
-        //   the deployed statement always correlates (groups_id = g.id AND
-        //   filecheck = f.stage). Materialization is reachable only in the
-        //   constant form -- the correlated reference prevents the
-        //   decorrelation it needs -- so EXPLAIN on the shipped shape returns
-        //   FirstMatch at every cardinality tested, including 1,272,999
-        //   pending binaries, above the incident's 1.19M. Mine was walk
-        //   distance, the probe walking a (group, filecheck) partition in
-        //   dateadded order until it finds a pending binary; never
-        //   reproduced, and the probe measures 0.043 s at above-incident
-        //   cardinality.
-        //
-        //   So the construct is gone not because we know what it did, but
-        //   because its cost was not bounded by anything either reviewer
-        //   could characterise, and nothing in the configuration would have
-        //   captured the plan if it had been. Do not go looking for a
-        //   materialization flip here: you will find FirstMatch every time
-        //   and conclude this revert was unnecessary.
-        //
-        //   This form has neither property. It is linear in the pending set,
-        //   with no per-partition walk and no semi-join for the optimizer to
-        //   choose a strategy for, so its cost is predictable and sits inside
-        //   the statement timeout with room. When the thing at risk is the
-        //   orchestrator's lease, predictable beats fast.
-        //
-        //   Neither of us can reproduce the hang: pending binaries were
-        //   1.19M at 10:26 and peaked at 1.46M, against the 607,718 live now,
-        //   and that cardinality is the input to the cost decision. So this is
-        //   not a fix verified against the failure; it is the removal of the
-        //   construct both candidate explanations need.
+        //   History, because this is the shape the 2026-11-29 incident is
+        //   remembered for: the ordered-probe form then wedged the statement
+        //   for 3,801 s with no captured plan and no established mechanism,
+        //   and the single-pass MIN replaced it on the grounds that its cost
+        //   was linear and bounded. This walk keeps that property, and it
+        //   drops both constructs the two dead explanations needed:
+        //   * there is no per-(group, filecheck) lattice of partitions, so no
+        //     per-partition walk can multiply; it is one range scan of one
+        //     index, pinned by FORCE INDEX so the optimizer cannot pick
+        //     another driving order;
+        //   * there is no EXISTS, so there is no semi-join for the optimizer
+        //     to materialize. The EXISTS spelling of this same walk IS
+        //     planned as a materialized semi-join over every pending binary
+        //     and took 1.81 s; a scalar LIMIT 1 subquery cannot be.
+        //   Worst case -- every collection older than the answer has no
+        //   pending binary -- the walk visits each collection once with one
+        //   group eq_ref and one binaries index probe: the same linear bound
+        //   as the MIN it replaced (594k index rows), and still inside the
+        //   session max_statement_time. `dateadded IS NOT NULL` is required,
+        //   not cosmetic: ascending order puts NULLs first, and MIN() used to
+        //   skip them.
         // - the exact same pending-binary count also feeds binaries_backlog,
         //   which used to issue its own COUNT(*) (0.24 s) over the same rows.
         //
