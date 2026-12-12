@@ -131,7 +131,7 @@ final class ReleaseProcessingHopelessSingletonTest extends TestCase
         );
     }
 
-    public function test_purge_command_resumes_from_its_cursor_and_wraps_once(): void
+    public function test_first_purge_pass_ignores_a_stale_cursor_and_sweeps_every_id(): void
     {
         $this->seedScenario();
         $key = PurgeHopelessCollections::CURSOR_KEY.':0';
@@ -140,7 +140,7 @@ final class ReleaseProcessingHopelessSingletonTest extends TestCase
         $this->artisan('nntmux:purge-hopeless-collections', ['--age-minutes' => 120, '--window' => 100])
             ->assertSuccessful();
 
-        // Ids 6-8 first, then the wrap covers 1-5.
+        // The first pass in a process is a full sweep from id 0.
         $this->assertScenarioOutcome();
         $this->assertSame(0, (int) Cache::store('array')->get($key));
     }
@@ -163,7 +163,7 @@ final class ReleaseProcessingHopelessSingletonTest extends TestCase
         $this->assertSame(0, (int) Cache::store('array')->get($key));
     }
 
-    public function test_purge_command_wraps_a_cursor_left_above_the_ceiling(): void
+    public function test_purge_command_full_sweep_ignores_a_cursor_left_above_the_ceiling(): void
     {
         $this->seedScenario();
         $key = PurgeHopelessCollections::CURSOR_KEY.':0';
