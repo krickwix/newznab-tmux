@@ -65,5 +65,6 @@ Schedule::call(function () {
 Schedule::command('tmux:health-check --auto-restart')->everyThirtyMinutes()->withoutOverlapping();
 Schedule::command('nntmux:check-service-health')->everyMinute()->withoutOverlapping();
 // Keep the admin dashboard snapshot (Cache::flexible) hot so admins never pay
-// the cold-cache cost when opening /admin/index.
-Schedule::command('admin:warm-dashboard')->everyMinute()->withoutOverlapping();
+// the cold-cache cost when opening /admin/index. Ten minutes is inside the
+// snapshot's 900 s stale window, and reads in between refresh it themselves.
+Schedule::command('admin:warm-dashboard')->everyTenMinutes()->withoutOverlapping();

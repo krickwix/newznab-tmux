@@ -11,6 +11,8 @@ use App\Models\UsenetGroup;
 use App\Models\User;
 use App\Models\UserActivity;
 use App\Support\ApproximateRowCount;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Cache;
 
 /**
@@ -18,8 +20,10 @@ use Illuminate\Support\Facades\Cache;
  * Cache::flexible() entry so the controller never blocks on cold queries.
  *
  * - Fresh window: 60s
- * - Stale-while-revalidate window: 600s
- * - Warmed every minute by the `admin:warm-dashboard` scheduled command.
+ * - Stale-while-revalidate window: 900s
+ * - Warmed every ten minutes by the `admin:warm-dashboard` scheduled command,
+ *   so the entry never expires between two warms (900s > 600s cadence) and a
+ *   read inside the stale window refreshes it in the background.
  */
 class AdminDashboardSnapshotService
 {
@@ -28,7 +32,7 @@ class AdminDashboardSnapshotService
     /**
      * @var array{0: int, 1: int}
      */
-    private const CACHE_TTL = [60, 600];
+    private const CACHE_TTL = [60, 900];
 
     public function __construct(
         private readonly UserStatsService $userStatsService,
@@ -97,7 +101,6 @@ class AdminDashboardSnapshotService
      */
     private function buildStats(): array
     {
-        $today = now()->format('Y-m-d');
 
         // Approximate counts on huge tables — InnoDB metadata estimates are
         // good enough for the admin overview tiles.
@@ -118,8 +121,8 @@ class AdminDashboardSnapshotService
             ->where('is_permanent', true)
             ->count();
 
-        $releasesToday = Release::whereDate('adddate', $today)->count();
-        $usersToday = User::whereNull('deleted_at')->whereDate('created_at', $today)->count();
+        $releasesToday = $this->countToday(Release::query(), 'adddate');
+        $usersToday = $this->countToday(User::whereNull('deleted_at'), 'created_at');
 
         return [
             'releases' => $releasesCount,
@@ -134,6 +137,25 @@ class AdminDashboardSnapshotService
             'permanently_deleted_users' => $permanentlyDeletedCount,
             'disk_free' => $this->systemMetricsService->getDiskSpace(),
         ];
+    }
+
+    /**
+     * Rows whose $column falls on today's date (app timezone).
+     *
+     * A half-open [today 00:00, tomorrow 00:00) range instead of whereDate():
+     * DATE(adddate) = ? cannot seek ix_releases_adddate and walked ~160k index
+     * entries per warm; the range is a short index seek with the same answer.
+     *
+     * @param  Builder<covariant Model>  $query
+     */
+    private function countToday(Builder $query, string $column): int
+    {
+        $todayStart = now()->startOfDay();
+
+        return $query
+            ->where($column, '>=', $todayStart)
+            ->where($column, '<', $todayStart->copy()->addDay())
+            ->count();
     }
 
     /**
