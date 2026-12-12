@@ -431,7 +431,7 @@ class PipelineSnapshotRepository
             $ages['nzbs'] = 0;
         }
         $now = time();
-        [$rates, $ewma] = $this->rates($backlogs, $previous);
+        [$rates, $ewma, $projectionEwma] = $this->rates($backlogs, $previous);
         $physicalCapacityHigh = $this->physicalCapacityHigh(
             $physicalParts,
             $binariesBacklog,
@@ -533,6 +533,7 @@ class PipelineSnapshotRepository
             profileOverride: $profileOverride,
             safetySampleSource: $signals['sample_source'] ?? 'live',
             safetySampleAgeSeconds: $signals['sample_age_seconds'] ?? 0,
+            backlogProjectionEwmaPerMinute: $projectionEwma,
         );
     }
 
@@ -1786,12 +1787,14 @@ class PipelineSnapshotRepository
     /**
      * @param  array<string, int>  $now
      * @param  array<string, int|float>|null  $previous
-     * @return array{array<string, float>, array<string, float>}
+     * @return array{array<string, float>, array<string, float>, array<string, float>}
      */
     private function rates(array $now, ?array $previous): array
     {
         $rates = [];
         $ewma = [];
+        $projectionEwma = [];
+        $projectionAlpha = $this->boundedFloatConfig('projection_ewma_alpha', 0.05, 0.001, 1.0);
         $currentTime = time();
         $previousObservedAt = $previous === null ? 0 : (int) ($previous['observed_at'] ?? 0);
         $elapsed = $currentTime - $previousObservedAt;
@@ -1805,9 +1808,15 @@ class PipelineSnapshotRepository
             $rate = ! $previousCompatible ? 0.0 : ($value - (int) ($previous[$stage] ?? $value)) * 60 / $elapsed;
             $rates[$stage] = $rate;
             $ewma[$stage] = ! $previousCompatible ? 0.0 : 0.3 * $rate + 0.7 * (float) ($previous['ewma_'.$stage] ?? 0.0);
+            // Same rate, slower memory (alpha 0.05 is a ~20-cycle, ~6.5 min
+            // time constant). A previous snapshot written before this key
+            // existed seeds it at 0, exactly as the fast EWMA cold-starts.
+            $projectionEwma[$stage] = ! $previousCompatible
+                ? 0.0
+                : $projectionAlpha * $rate + (1.0 - $projectionAlpha) * (float) ($previous['projection_ewma_'.$stage] ?? 0.0);
         }
 
-        return [$rates, $ewma];
+        return [$rates, $ewma, $projectionEwma];
     }
 
     /**

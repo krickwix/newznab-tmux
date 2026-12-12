@@ -97,6 +97,11 @@ final readonly class PipelineSnapshot
         // in for a failed fetch; the age is how old that sample is.
         public string $safetySampleSource = 'live',
         public int $safetySampleAgeSeconds = 0,
+        // Slow per-cycle EWMA of the same backlog rates, used only to project
+        // growth for the adaptive header timer. Empty means "not measured":
+        // readers fall back to $backlogEwmaPerMinute.
+        /** @var array<string, float> */
+        public array $backlogProjectionEwmaPerMinute = [],
     ) {}
 
     public function withPermitOutcome(
@@ -190,6 +195,7 @@ final readonly class PipelineSnapshot
             profileOverride: $this->profileOverride,
             safetySampleSource: $this->safetySampleSource,
             safetySampleAgeSeconds: $this->safetySampleAgeSeconds,
+            backlogProjectionEwmaPerMinute: $this->backlogProjectionEwmaPerMinute,
         );
     }
 

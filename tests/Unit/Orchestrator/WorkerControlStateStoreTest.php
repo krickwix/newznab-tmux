@@ -154,6 +154,24 @@ final class WorkerControlStateStoreTest extends TestCase
         ], $store->previousSnapshot());
     }
 
+    public function test_it_persists_the_projection_ewma_beside_the_fast_one(): void
+    {
+        $store = new WorkerControlStateStore;
+        $store->storeSnapshot(new PipelineSnapshot(
+            partsBacklog: 1,
+            binariesBacklog: 2,
+            collectionsBacklog: 3,
+            releasesBacklog: 4,
+            nzbsBacklog: 5,
+            backlogEwmaPerMinute: ['binaries' => 300.0],
+            backlogProjectionEwmaPerMinute: ['binaries' => 12.5],
+        ));
+
+        $previous = $store->previousSnapshot();
+        self::assertSame(300.0, $previous['ewma_binaries'] ?? null);
+        self::assertSame(12.5, $previous['projection_ewma_binaries'] ?? null);
+    }
+
     public function test_it_round_trips_and_clears_a_backfill_permit_observation(): void
     {
         $store = new WorkerControlStateStore;

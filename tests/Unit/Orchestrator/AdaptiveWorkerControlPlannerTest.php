@@ -20,6 +20,7 @@ final class AdaptiveWorkerControlPlannerTest extends TestCase
 
         config([
             'nntmux.orchestrator.pressure_projection_horizon_minutes' => 120,
+            'nntmux.orchestrator.adaptive_projection_horizon_minutes' => 120,
             'nntmux.orchestrator.high_watermarks' => [
                 'parts' => 300_000_000,
                 'binaries' => 1_000_000,
@@ -302,6 +303,93 @@ final class AdaptiveWorkerControlPlannerTest extends TestCase
 
         self::assertSame(20, $decision->profile->binariesSleepSeconds);
         self::assertContains('adaptive_binaries_fill', $decision->reasons);
+    }
+
+    public function test_a_fast_ewma_burst_alone_no_longer_holds_header_ingest_at_the_guard_timer(): void
+    {
+        // Live 2026-12-13: a binaries run's own insert burst drove the fast
+        // EWMA to +58k/min; x 120 min that projected a breach on a backlog at
+        // half its watermark. The slow projection EWMA carries the trend.
+        config(['nntmux.orchestrator.adaptive_projection_horizon_minutes' => 60]);
+
+        $decision = (new AdaptiveWorkerControlPlanner)->plan(
+            $this->decision(ControlProfile::Fill, false),
+            $this->growthSnapshot(binaries: 500_000, fast: 58_000.0, slow: 2_000.0),
+        );
+
+        // (500k + 2k x 60) / 1M = 0.62: steady (40 s by default), not guard.
+        self::assertSame(40, $decision->profile->binariesSleepSeconds);
+        self::assertContains('adaptive_binaries_steady', $decision->reasons);
+        self::assertNotContains('adaptive_binaries_input_guard', $decision->reasons);
+    }
+
+    public function test_sustained_growth_on_the_slow_ewma_still_reaches_the_guard_tier(): void
+    {
+        config(['nntmux.orchestrator.adaptive_projection_horizon_minutes' => 60]);
+
+        $decision = (new AdaptiveWorkerControlPlanner)->plan(
+            $this->decision(ControlProfile::Fill, false),
+            $this->growthSnapshot(binaries: 500_000, fast: 0.0, slow: 8_000.0),
+        );
+
+        // (500k + 8k x 60) / 1M = 0.98.
+        self::assertSame(160, $decision->profile->binariesSleepSeconds);
+        self::assertContains('adaptive_binaries_input_guard', $decision->reasons);
+    }
+
+    public function test_a_backlog_near_its_watermark_reaches_the_guard_tier_with_no_growth_at_all(): void
+    {
+        config(['nntmux.orchestrator.adaptive_projection_horizon_minutes' => 30]);
+
+        $decision = (new AdaptiveWorkerControlPlanner)->plan(
+            $this->decision(ControlProfile::Fill, false),
+            $this->growthSnapshot(binaries: 900_000, fast: -40_000.0, slow: -1_000.0),
+        );
+
+        self::assertSame(160, $decision->profile->binariesSleepSeconds);
+        self::assertContains('adaptive_binaries_input_guard', $decision->reasons);
+    }
+
+    public function test_a_non_finite_projection_fails_toward_the_guard_tier(): void
+    {
+        $decision = (new AdaptiveWorkerControlPlanner)->plan(
+            $this->decision(ControlProfile::Fill, false),
+            $this->growthSnapshot(binaries: 10_000, fast: 0.0, slow: INF),
+        );
+
+        self::assertSame(160, $decision->profile->binariesSleepSeconds);
+    }
+
+    public function test_without_a_projection_ewma_the_planner_falls_back_to_the_fast_one(): void
+    {
+        $snapshot = $this->growthSnapshot(binaries: 500_000, fast: 58_000.0, slow: 0.0);
+        $decision = (new AdaptiveWorkerControlPlanner)->plan(
+            $this->decision(ControlProfile::Fill, false),
+            new PipelineSnapshot(
+                partsBacklog: $snapshot->partsBacklog,
+                binariesBacklog: $snapshot->binariesBacklog,
+                collectionsBacklog: $snapshot->collectionsBacklog,
+                releasesBacklog: 0,
+                nzbsBacklog: 0,
+                backlogEwmaPerMinute: $snapshot->backlogEwmaPerMinute,
+            ),
+        );
+
+        self::assertSame(160, $decision->profile->binariesSleepSeconds);
+    }
+
+    private function growthSnapshot(int $binaries, float $fast, float $slow): PipelineSnapshot
+    {
+        return new PipelineSnapshot(
+            partsBacklog: 1_000_000,
+            binariesBacklog: $binaries,
+            collectionsBacklog: 1_000,
+            releasesBacklog: 0,
+            nzbsBacklog: 0,
+            collectionsTotalBacklog: 1_000,
+            backlogEwmaPerMinute: ['parts' => 0.0, 'binaries' => $fast, 'collections' => 0.0, 'collections_total' => 0.0],
+            backlogProjectionEwmaPerMinute: ['parts' => 0.0, 'binaries' => $slow, 'collections' => 0.0, 'collections_total' => 0.0],
+        );
     }
 
     private function decision(ControlProfile $profile, bool $backfillPermitted): ControlDecision

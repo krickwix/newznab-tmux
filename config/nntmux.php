@@ -411,6 +411,18 @@ return [
         'database_current_wait_hard_seconds' => min(300, max(15, (int) env('NNTMUX_ORCHESTRATOR_DB_CURRENT_WAIT_HARD_SECONDS', 30))),
         'database_profile_stable_seconds' => min(600, max(30, (int) env('NNTMUX_ORCHESTRATOR_DB_PROFILE_STABLE_SECONDS', 120))),
         'pressure_projection_horizon_minutes' => max(1, (int) env('NNTMUX_ORCHESTRATOR_PRESSURE_HORIZON_MINUTES', 120)),
+        // The adaptive binaries timer projects backlog growth with a SLOW
+        // per-cycle EWMA kept beside the fast (alpha 0.3) one, over its own
+        // horizon. The fast EWMA has a ~1 min time constant: a single binaries
+        // or backfill run's insert burst x 120 min projected a breach on 46% of
+        // fill cycles and held header ingest at the guard timer (replay of 6 h
+        // of live decisions: mean planned sleep 95 s; alpha 0.05 over 60 min:
+        // 45 s; over 30 min: 32 s). Only the header timer reads these two keys;
+        // backfill admission (PipelinePressureClassifier) keeps the fast EWMA
+        // and pressure_projection_horizon_minutes. alpha 0.3 + horizon 120
+        // restores the previous behaviour exactly.
+        'projection_ewma_alpha' => min(1.0, max(0.001, (float) filter_var(env('NNTMUX_ORCHESTRATOR_PROJECTION_EWMA_ALPHA'), FILTER_VALIDATE_FLOAT, ['options' => ['default' => 0.05]]))),
+        'adaptive_projection_horizon_minutes' => min(1440, max(1, (int) filter_var(env('NNTMUX_ORCHESTRATOR_ADAPTIVE_PROJECTION_HORIZON_MINUTES'), FILTER_VALIDATE_INT, ['options' => ['default' => 60]]))),
         'body_recovery_source_regex_ids' => array_values(array_map(
             'intval',
             array_filter(array_map('trim', explode(',', (string) env('NNTMUX_ORCHESTRATOR_BODY_RECOVERY_SOURCE_REGEX_IDS', '-20'))), static fn (string $value): bool => $value !== '')

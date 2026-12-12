@@ -186,6 +186,9 @@ class WorkerControlStateStore
         foreach ($snapshot->backlogEwmaPerMinute as $stage => $rate) {
             $value['ewma_'.$stage] = $rate;
         }
+        foreach ($snapshot->backlogProjectionEwmaPerMinute as $stage => $rate) {
+            $value['projection_ewma_'.$stage] = $rate;
+        }
         Cache::store((string) config('nntmux.orchestrator.state_store', 'redis'))->forever(self::SNAPSHOT_KEY, $value);
     }
 

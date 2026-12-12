@@ -1374,6 +1374,55 @@ final class PipelineSnapshotRepositoryTest extends TestCase
         }
     }
 
+    public function test_projection_ewma_is_a_slow_ewma_of_the_same_rate_seeded_from_its_own_key(): void
+    {
+        config([
+            'nntmux.orchestrator.snapshot_max_age_seconds' => 180,
+            'nntmux.orchestrator.projection_ewma_alpha' => 0.05,
+        ]);
+        $repository = new PipelineSnapshotRepository(
+            new PrometheusSafetySignalProvider,
+            app(NzbBacklogCreationService::class),
+        );
+        $method = new ReflectionMethod($repository, 'rates');
+
+        // +60,000 binaries in 60 s: a single run's burst.
+        [$rates, $ewma, $projection] = $method->invoke($repository, ['binaries' => 160_000, 'releases' => 5], [
+            'schema_version' => 5,
+            'binaries' => 100_000,
+            'releases' => 5,
+            'ewma_binaries' => 0.0,
+            'projection_ewma_binaries' => 1_000.0,
+            'observed_at' => time() - 60,
+        ]);
+
+        self::assertEqualsWithDelta(60_000.0, $rates['binaries'], 2_000.0);
+        // fast: 0.3 x rate; slow: 0.05 x rate + 0.95 x its own previous value.
+        self::assertEqualsWithDelta(0.3 * $rates['binaries'], $ewma['binaries'], 0.001);
+        self::assertEqualsWithDelta(0.05 * $rates['binaries'] + 950.0, $projection['binaries'], 0.001);
+        // A previous snapshot without the new key seeds it at zero, never
+        // from the fast EWMA.
+        self::assertSame(0.0, $projection['releases']);
+    }
+
+    public function test_stale_previous_snapshots_reset_the_projection_ewma_too(): void
+    {
+        config(['nntmux.orchestrator.snapshot_max_age_seconds' => 180]);
+        $repository = new PipelineSnapshotRepository(
+            new PrometheusSafetySignalProvider,
+            app(NzbBacklogCreationService::class),
+        );
+        $method = new ReflectionMethod($repository, 'rates');
+
+        [, , $projection] = $method->invoke($repository, ['parts' => 200], [
+            'parts' => 100,
+            'projection_ewma_parts' => 99.0,
+            'observed_at' => time() - 181,
+        ]);
+
+        self::assertSame(0.0, $projection['parts']);
+    }
+
     public function test_stale_or_future_previous_snapshots_cannot_influence_rates_or_ewma(): void
     {
         config(['nntmux.orchestrator.snapshot_max_age_seconds' => 180]);
