@@ -160,6 +160,31 @@ final class HopelessCollectionPurger
     }
 
     /**
+     * Lowest id in ($after, $maxId] first seen at or after $cutoff, or 0.
+     *
+     * Ids and dateadded are not strictly in step: an insert that waited on
+     * locks gets a later id than rows stamped after it. A row like that sits
+     * below the ceiling yet is still too young to delete, so the lane's
+     * high-water mark must stop short of it until it has aged.
+     *
+     * @throws Throwable
+     */
+    public function firstIdNotBefore(DateTimeInterface $cutoff, int $after, int $maxId): int
+    {
+        if ($maxId <= $after) {
+            return 0;
+        }
+
+        return (int) $this->retryTransient(
+            static fn (): mixed => Collection::query()
+                ->where('id', '>', $after)
+                ->where('id', '<=', $maxId)
+                ->where('dateadded', '>=', $cutoff)
+                ->min('id')
+        );
+    }
+
+    /**
      * @template T
      *
      * @param  callable(): T  $operation
