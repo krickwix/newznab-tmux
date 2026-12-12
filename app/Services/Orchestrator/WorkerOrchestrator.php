@@ -621,6 +621,7 @@ class WorkerOrchestrator
                     'hard_breach_at' => $snapshot->databaseRowLockHardBreachAt,
                     'current_wait_started_at' => $snapshot->databaseCurrentWaitStartedAt,
                     'admission_safe' => $snapshot->databaseAdmissionSafe,
+                    'soft_breach_streak' => $snapshot->databaseSoftBreachStreak,
                 ],
                 'storage_available_bytes' => $snapshot->storageAvailableBytes,
                 'safety_sample' => [

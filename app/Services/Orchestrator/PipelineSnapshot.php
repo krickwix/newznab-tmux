@@ -102,6 +102,10 @@ final readonly class PipelineSnapshot
         // readers fall back to $backlogEwmaPerMinute.
         /** @var array<string, float> */
         public array $backlogProjectionEwmaPerMinute = [],
+        // Consecutive snapshots with a deadlock-delta or burst breach; those
+        // triggers publish fail_safe only once this reaches the configured
+        // count.
+        public int $databaseSoftBreachStreak = 0,
     ) {}
 
     public function withPermitOutcome(
@@ -196,6 +200,7 @@ final readonly class PipelineSnapshot
             safetySampleSource: $this->safetySampleSource,
             safetySampleAgeSeconds: $this->safetySampleAgeSeconds,
             backlogProjectionEwmaPerMinute: $this->backlogProjectionEwmaPerMinute,
+            databaseSoftBreachStreak: $this->databaseSoftBreachStreak,
         );
     }
 

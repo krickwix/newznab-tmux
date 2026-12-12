@@ -408,6 +408,11 @@ return [
         // New InnoDB deadlocks since the previous sample that count as a hard
         // breach. 1 keeps the historical any-deadlock behaviour.
         'database_deadlock_hard_count' => min(1000, max(1, (int) env('NNTMUX_ORCHESTRATOR_DB_DEADLOCK_HARD_COUNT', 1))),
+        // Consecutive snapshots a deadlock-delta or row-lock-burst breach must
+        // hold before it publishes fail_safe (it blocks backfill admission at
+        // once either way). Current-wait and row-lock rate breaches, and the
+        // memory/CPU/storage gates, stay immediate. 1 = previous behaviour.
+        'database_soft_breach_consecutive' => min(10, max(1, (int) filter_var(env('NNTMUX_ORCHESTRATOR_DB_SOFT_BREACH_CONSECUTIVE'), FILTER_VALIDATE_INT, ['options' => ['default' => 2]]))),
         'database_current_wait_hard_seconds' => min(300, max(15, (int) env('NNTMUX_ORCHESTRATOR_DB_CURRENT_WAIT_HARD_SECONDS', 30))),
         'database_profile_stable_seconds' => min(600, max(30, (int) env('NNTMUX_ORCHESTRATOR_DB_PROFILE_STABLE_SECONDS', 120))),
         'pressure_projection_horizon_minutes' => max(1, (int) env('NNTMUX_ORCHESTRATOR_PRESSURE_HORIZON_MINUTES', 120)),

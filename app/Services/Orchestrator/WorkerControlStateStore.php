@@ -181,6 +181,7 @@ class WorkerControlStateStore
             'database_row_lock_hard_breach_at' => $snapshot->databaseRowLockHardBreachAt,
             'database_current_wait_started_at' => $snapshot->databaseCurrentWaitStartedAt,
             'database_admission_safe' => $snapshot->databaseAdmissionSafe,
+            'database_soft_breach_streak' => $snapshot->databaseSoftBreachStreak,
             'observed_at' => $snapshot->observedAt,
         ];
         foreach ($snapshot->backlogEwmaPerMinute as $stage => $rate) {

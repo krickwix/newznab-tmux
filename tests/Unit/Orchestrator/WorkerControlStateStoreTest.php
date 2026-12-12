@@ -121,6 +121,7 @@ final class WorkerControlStateStoreTest extends TestCase
             schedulableCollectionsBacklog: 10,
             releaseYieldPerMinute: 1.5,
             releaseCreatedTotal: 67,
+            databaseSoftBreachStreak: 1,
         ));
 
         self::assertSame([
@@ -150,6 +151,7 @@ final class WorkerControlStateStoreTest extends TestCase
             'database_row_lock_hard_breach_at' => 90,
             'database_current_wait_started_at' => 75,
             'database_admission_safe' => false,
+            'database_soft_breach_streak' => 1,
             'observed_at' => 7,
         ], $store->previousSnapshot());
     }

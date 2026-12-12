@@ -521,6 +521,7 @@ class PipelineSnapshotRepository
             databaseRowLockAdmissionBlocked: $database['database_row_lock_admission_blocked'],
             databaseRowLockHardBreachAt: $database['database_row_lock_hard_breach_at'],
             databaseCurrentWaitStartedAt: $database['database_current_wait_started_at'],
+            databaseSoftBreachStreak: $database['database_soft_breach_streak'],
             databaseAdmissionSafe: $databaseAdmissionSafe,
             schedulablePartsBacklog: $schedulableParts,
             schedulableBinariesBacklog: $schedulableBinaries,
@@ -549,7 +550,8 @@ class PipelineSnapshotRepository
      *     database_row_lock_admission_blocked: bool,
      *     database_row_lock_hard_breach_at: int,
      *     database_current_wait_started_at: int,
-     *     database_admission_safe: bool
+     *     database_admission_safe: bool,
+     *     database_soft_breach_streak: int
      * }
      */
     private function databaseContentionTelemetry(
@@ -568,6 +570,7 @@ class PipelineSnapshotRepository
         $instantHardRate = $this->boundedFloatConfig('database_row_lock_instant_hard_rate', 30.0, $hardRate, 10_000.0);
         $hardCooldownSeconds = $this->boundedIntConfig('database_row_lock_hard_cooldown_seconds', 600, 60, 86_400);
         $deadlockHardCount = $this->boundedIntConfig('database_deadlock_hard_count', 1, 1, 1_000);
+        $softBreachConsecutive = $this->boundedIntConfig('database_soft_breach_consecutive', 2, 1, 10);
         $currentWaitHardSeconds = $this->boundedIntConfig('database_current_wait_hard_seconds', 30, 5, 300);
         $profileStableSeconds = $this->boundedIntConfig('database_profile_stable_seconds', 120, 60, $windowSeconds);
         $snapshotMaxAgeSeconds = $this->boundedIntConfig('snapshot_max_age_seconds', 180, 60, 600);
@@ -584,6 +587,7 @@ class PipelineSnapshotRepository
                 'database_row_lock_hard_breach_at' => $now,
                 'database_current_wait_started_at' => $currentWaits !== null && $currentWaits > 0 ? $now : 0,
                 'database_admission_safe' => false,
+                'database_soft_breach_streak' => 0,
             ];
         }
 
@@ -606,6 +610,7 @@ class PipelineSnapshotRepository
                 'database_row_lock_hard_breach_at' => 0,
                 'database_current_wait_started_at' => $currentWaits > 0 ? $now : 0,
                 'database_admission_safe' => false,
+                'database_soft_breach_streak' => 0,
             ];
         }
 
@@ -640,12 +645,26 @@ class PipelineSnapshotRepository
         $burst = $delta >= $burstWaits && $elapsed <= $burstSeconds;
         $instantHard = $instantRate >= $instantHardRate;
         $windowHard = $windowComplete && $windowRate >= $hardRate;
-        $hardBreach = $deadlockDelta || $persistentCurrentWait || $burst || $instantHard || $windowHard;
-        $hardBreachAt = $hardBreach ? $now : max(0, (int) ($previous['database_row_lock_hard_breach_at'] ?? 0));
+        // Deadlock-delta and burst triggers are single-sample counter deltas.
+        // Alone they flipped the fleet into fail_safe for one ~20 s
+        // generation at a time (74 of 1,047 cycles on 2026-12-13, 33 of them
+        // with no rate breach at all), and every lane that read that
+        // generation kept its 300 s / 1800 s fail-safe timer. They now have
+        // to hold for N consecutive snapshots before fail_safe is published.
+        // A sustained current wait and the instant / window row-lock rates
+        // stay immediate, as do the memory, CPU and storage gates, which are
+        // not computed here. An unconfirmed soft breach still blocks backfill
+        // admission and starts the admission cooldown exactly as before; only
+        // the fail_safe publication waits.
+        $softBreach = $deadlockDelta || $burst;
+        $softBreachStreak = $softBreach ? max(0, (int) ($previous['database_soft_breach_streak'] ?? 0)) + 1 : 0;
+        $immediateBreach = $persistentCurrentWait || $instantHard || $windowHard;
+        $hardBreach = $immediateBreach || ($softBreach && $softBreachStreak >= $softBreachConsecutive);
+        $hardBreachAt = $hardBreach || $softBreach ? $now : max(0, (int) ($previous['database_row_lock_hard_breach_at'] ?? 0));
         $cooldownActive = $hardBreachAt > 0 && $now - $hardBreachAt < $hardCooldownSeconds;
 
         $admissionBlocked = (bool) ($previous['database_row_lock_admission_blocked'] ?? true);
-        if ($instantRate >= $blockRate || $currentWaits > 0 || $hardBreach || $cooldownActive) {
+        if ($instantRate >= $blockRate || $currentWaits > 0 || $hardBreach || $softBreach || $cooldownActive) {
             $admissionBlocked = true;
         } elseif ($windowComplete) {
             if ($windowRate >= $blockRate) {
@@ -678,6 +697,7 @@ class PipelineSnapshotRepository
             'database_row_lock_hard_breach_at' => $hardBreachAt,
             'database_current_wait_started_at' => $currentWaitStartedAt,
             'database_admission_safe' => $admissionSafe,
+            'database_soft_breach_streak' => $softBreachStreak,
         ];
     }
 

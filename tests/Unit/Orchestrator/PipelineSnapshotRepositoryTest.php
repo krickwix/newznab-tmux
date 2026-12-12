@@ -145,6 +145,9 @@ final class PipelineSnapshotRepositoryTest extends TestCase
 
     public function test_row_lock_hard_breaches_cover_window_burst_instant_deadlock_current_wait_and_missing_metrics(): void
     {
+        // Every trigger on its first sample; the consecutive-sample rule for
+        // deadlock and burst has its own tests below.
+        config(['nntmux.orchestrator.database_soft_breach_consecutive' => 1]);
         $repository = new PipelineSnapshotRepository(
             new PrometheusSafetySignalProvider,
             app(NzbBacklogCreationService::class),
@@ -193,6 +196,7 @@ final class PipelineSnapshotRepositoryTest extends TestCase
 
     public function test_deadlock_hard_count_sets_how_many_new_deadlocks_breach(): void
     {
+        config(['nntmux.orchestrator.database_soft_breach_consecutive' => 1]);
         $repository = new PipelineSnapshotRepository(
             new PrometheusSafetySignalProvider,
             app(NzbBacklogCreationService::class),
@@ -219,6 +223,119 @@ final class PipelineSnapshotRepositoryTest extends TestCase
         self::assertTrue($method->invoke($repository, 25, 0, 100, $previous, 1_120)['database_waits_safe']);
         self::assertTrue($method->invoke($repository, 26, 0, 100, $previous, 1_120)['database_waits_safe']);
         self::assertFalse($method->invoke($repository, 27, 0, 100, $previous, 1_120)['database_waits_safe']);
+    }
+
+    public function test_a_single_deadlock_or_burst_sample_blocks_admission_but_does_not_publish_fail_safe(): void
+    {
+        config([
+            'nntmux.orchestrator.database_deadlock_hard_count' => 3,
+            'nntmux.orchestrator.database_soft_breach_consecutive' => 2,
+        ]);
+        $repository = new PipelineSnapshotRepository(
+            new PrometheusSafetySignalProvider,
+            app(NzbBacklogCreationService::class),
+        );
+        $method = new ReflectionMethod($repository, 'databaseContentionTelemetry');
+        $previous = $this->cleanContentionBaseline();
+
+        // Three new deadlocks, no row-lock waits at all.
+        $first = $method->invoke($repository, 27, 0, 100, $previous, 1_120);
+        self::assertTrue($first['database_waits_safe'], 'One deadlock sample must not flip the fleet to fail_safe.');
+        self::assertSame(1, $first['database_soft_breach_streak']);
+        self::assertTrue($first['database_row_lock_admission_blocked']);
+        self::assertFalse($first['database_admission_safe']);
+        self::assertSame(1_120, $first['database_row_lock_hard_breach_at'], 'Admission cooldown starts at once.');
+
+        $second = $method->invoke($repository, 30, 0, 100, array_merge($previous, $first, [
+            'database_deadlocks' => 27,
+            'observed_at' => 1_120,
+        ]), 1_140);
+        self::assertFalse($second['database_waits_safe'], 'The second consecutive deadlock sample is a hard breach.');
+        self::assertSame(2, $second['database_soft_breach_streak']);
+
+        // A burst (12 waits in 20 s = 36/min, above the instant rate too, so
+        // raise the instant threshold, and start the window recently so it
+        // is incomplete, to isolate the burst trigger).
+        config(['nntmux.orchestrator.database_row_lock_instant_hard_rate' => 1_000.0]);
+        $burst = $method->invoke($repository, 24, 0, 112, array_merge($previous, [
+            'database_row_lock_window_started_at' => 1_100,
+        ]), 1_120);
+        self::assertTrue($burst['database_waits_safe']);
+        self::assertSame(1, $burst['database_soft_breach_streak']);
+        self::assertTrue($burst['database_row_lock_admission_blocked']);
+    }
+
+    public function test_a_clean_sample_resets_the_soft_breach_streak(): void
+    {
+        config([
+            'nntmux.orchestrator.database_deadlock_hard_count' => 3,
+            'nntmux.orchestrator.database_soft_breach_consecutive' => 2,
+        ]);
+        $repository = new PipelineSnapshotRepository(
+            new PrometheusSafetySignalProvider,
+            app(NzbBacklogCreationService::class),
+        );
+        $method = new ReflectionMethod($repository, 'databaseContentionTelemetry');
+        $previous = $this->cleanContentionBaseline();
+
+        $first = $method->invoke($repository, 27, 0, 100, $previous, 1_120);
+        $clean = $method->invoke($repository, 27, 0, 100, array_merge($previous, $first, [
+            'database_deadlocks' => 27,
+            'observed_at' => 1_120,
+        ]), 1_140);
+        self::assertSame(0, $clean['database_soft_breach_streak']);
+        self::assertTrue($clean['database_waits_safe']);
+
+        $again = $method->invoke($repository, 30, 0, 100, array_merge($previous, $clean, [
+            'database_deadlocks' => 27,
+            'observed_at' => 1_140,
+        ]), 1_160);
+        self::assertTrue($again['database_waits_safe'], 'Alternating samples are not consecutive.');
+        self::assertSame(1, $again['database_soft_breach_streak']);
+    }
+
+    public function test_current_wait_and_rate_breaches_stay_immediate_under_the_soft_breach_rule(): void
+    {
+        config(['nntmux.orchestrator.database_soft_breach_consecutive' => 5]);
+        $repository = new PipelineSnapshotRepository(
+            new PrometheusSafetySignalProvider,
+            app(NzbBacklogCreationService::class),
+        );
+        $method = new ReflectionMethod($repository, 'databaseContentionTelemetry');
+        $previous = $this->cleanContentionBaseline();
+
+        // A current wait that started 30 s ago (the default hard bound).
+        $wait = $method->invoke($repository, 24, 1, 100, array_merge($previous, [
+            'database_current_waits' => 1,
+            'database_current_wait_started_at' => 1_090,
+        ]), 1_120);
+        self::assertFalse($wait['database_waits_safe']);
+
+        // 30 waits/minute instantaneously.
+        $instant = $method->invoke($repository, 24, 0, 105, $previous, 1_110);
+        self::assertFalse($instant['database_waits_safe']);
+        self::assertSame(0, $instant['database_soft_breach_streak']);
+
+        // Unreadable status counters still fail closed at once.
+        self::assertFalse($method->invoke($repository, null, 0, 100, $previous, 1_120)['database_waits_safe']);
+    }
+
+    /** @return array<string, int|bool> */
+    private function cleanContentionBaseline(): array
+    {
+        return [
+            'schema_version' => 3,
+            'database_deadlocks' => 24,
+            'database_current_waits' => 0,
+            'database_row_lock_waits' => 100,
+            'database_row_lock_window_started_at' => 1_000,
+            'database_row_lock_window_start_count' => 100,
+            'database_row_lock_admission_blocked' => false,
+            'database_row_lock_hard_breach_at' => 0,
+            'database_current_wait_started_at' => 0,
+            'database_admission_safe' => true,
+            'observed_at' => 1_100,
+        ];
     }
 
     public function test_row_lock_rates_above_the_former_config_clamps_take_effect(): void
@@ -289,6 +406,42 @@ final class PipelineSnapshotRepositoryTest extends TestCase
             self::assertSame(1000.0, $orchestrator['database_row_lock_admission_block_rate']);
             self::assertSame(2000.0, $orchestrator['database_row_lock_hard_rate']);
             self::assertSame(1, $orchestrator['database_deadlock_hard_count']);
+        } finally {
+            foreach ($saved as $key => $value) {
+                $this->setEnvironmentValue($key, $value === false ? null : $value);
+            }
+        }
+    }
+
+    public function test_config_file_parses_the_new_orchestrator_keys_tolerantly(): void
+    {
+        $keys = [
+            'NNTMUX_ORCHESTRATOR_DB_SOFT_BREACH_CONSECUTIVE',
+            'NNTMUX_ORCHESTRATOR_PROJECTION_EWMA_ALPHA',
+            'NNTMUX_ORCHESTRATOR_ADAPTIVE_PROJECTION_HORIZON_MINUTES',
+        ];
+        $saved = [];
+        foreach ($keys as $key) {
+            $saved[$key] = getenv($key);
+        }
+
+        try {
+            // A blank ConfigMap key (envsubst) must mean "default", not 0.
+            foreach ($keys as $key) {
+                $this->setEnvironmentValue($key, '');
+            }
+            $orchestrator = (require base_path('config/nntmux.php'))['orchestrator'];
+            self::assertSame(2, $orchestrator['database_soft_breach_consecutive']);
+            self::assertSame(0.05, $orchestrator['projection_ewma_alpha']);
+            self::assertSame(60, $orchestrator['adaptive_projection_horizon_minutes']);
+
+            $this->setEnvironmentValue('NNTMUX_ORCHESTRATOR_DB_SOFT_BREACH_CONSECUTIVE', '0');
+            $this->setEnvironmentValue('NNTMUX_ORCHESTRATOR_PROJECTION_EWMA_ALPHA', '0.3');
+            $this->setEnvironmentValue('NNTMUX_ORCHESTRATOR_ADAPTIVE_PROJECTION_HORIZON_MINUTES', '120');
+            $orchestrator = (require base_path('config/nntmux.php'))['orchestrator'];
+            self::assertSame(1, $orchestrator['database_soft_breach_consecutive']);
+            self::assertSame(0.3, $orchestrator['projection_ewma_alpha']);
+            self::assertSame(120, $orchestrator['adaptive_projection_horizon_minutes']);
         } finally {
             foreach ($saved as $key => $value) {
                 $this->setEnvironmentValue($key, $value === false ? null : $value);
