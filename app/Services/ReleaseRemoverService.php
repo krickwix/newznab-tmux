@@ -102,6 +102,9 @@ class ReleaseRemoverService
      */
     private array $removalHandlers;
 
+    /** @var array<string, string|null> groupname pattern => clause, for this process */
+    private array $groupIDsClauseCache = [];
+
     public function __construct(
         ?ReleaseManagementService $releaseManagement = null,
         ?NzbService $nzb = null,
@@ -758,17 +761,22 @@ class ReleaseRemoverService
             return '';
         }
 
+        // Many blacklist rules share one groupname pattern (9 of 19 on prod
+        // use `alt\.binaries\..*`); each lookup REGEXP-scans all ~111k
+        // usenet_groups rows, so resolve each pattern once per run.
+        if (\array_key_exists($groupname, $this->groupIDsClauseCache)) {
+            return $this->groupIDsClauseCache[$groupname];
+        }
+
         $groupIDs = DB::select(
             'SELECT id FROM usenet_groups WHERE name REGEXP '.escapeString($groupname)
         );
 
-        if (empty($groupIDs)) {
-            return null;
-        }
+        $clause = empty($groupIDs)
+            ? null
+            : ' AND r.groups_id IN ('.collect($groupIDs)->pluck('id')->implode(',').') ';
 
-        $ids = collect($groupIDs)->pluck('id')->implode(',');
-
-        return ' AND r.groups_id IN ('.$ids.') ';
+        return $this->groupIDsClauseCache[$groupname] = $clause;
     }
 
     /**
