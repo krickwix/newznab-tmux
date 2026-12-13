@@ -79,6 +79,12 @@ return [
     'distributed_nzb_terminal_stale_enabled' => filter_var(env('NNTMUX_DISTRIBUTED_NZB_TERMINAL_STALE_ENABLED', false), FILTER_VALIDATE_BOOL),
     'distributed_release_pump_deadline_seconds' => min(30, max(5, (int) env('NNTMUX_DISTRIBUTED_RELEASE_PUMP_DEADLINE_SECONDS', 25))),
     'distributed_release_pump_batch_size' => min(500, max(25, (int) env('NNTMUX_DISTRIBUTED_RELEASE_PUMP_BATCH_SIZE', 200))),
+    // How a releases pass runs its per-group pumps. "inprocess" runs them one
+    // after another inside the already-booted worker; "spawn" starts one
+    // `php artisan releases:process <gid>` child per group (each child pays
+    // ~0.63 CPU-s of Laravel bootstrap, ~58 % of the lane's CPU on v319).
+    // Anything else, including a blank value, means "inprocess".
+    'releases_runner_mode' => strtolower(trim((string) env('NNTMUX_RELEASES_RUNNER_MODE', ''))) === 'spawn' ? 'spawn' : 'inprocess',
     // Collections scanned per stage per cooperative release slice; the stage
     // cursor advances by rows scanned so non-qualifying rows are not re-read.
     'release_stage_scan_window' => min(20_000, max(100, (int) env('NNTMUX_RELEASE_STAGE_SCAN_WINDOW', 2000))),
