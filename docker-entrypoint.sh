@@ -7,6 +7,17 @@ if [ -z "${NNTMUX_OPCACHE_CLI+x}" ] && ! [ -w /tmp ]; then
     echo "opcache: /tmp is not writable, disabling the CLI opcache (NNTMUX_OPCACHE_CLI=0)" >&2
     export NNTMUX_OPCACHE_CLI=0
 fi
+# Horizon is long-lived and gains nothing from a boot cache, but with
+# file_cache_only the compiled scripts count against the process's own memory:
+# the master went from ~60 to 67 MB and exits once it passes horizon.memory_limit
+# (64 MB, config/horizon.php), crash-looping on v323. Its workers inherit this.
+case " $* " in
+    *" artisan horizon "*)
+        if [ -z "${NNTMUX_OPCACHE_CLI+x}" ]; then
+            export NNTMUX_OPCACHE_CLI=0
+        fi
+        ;;
+esac
 # Create .env file if it doesn't exist
 if [ ! -f .env ]; then
     echo "Creating .env file from environment variables..."
