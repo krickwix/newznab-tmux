@@ -14,8 +14,10 @@ use Throwable;
  * mode=shadow counts matches that were kept; mode=enforce counts matches
  * that were rejected. The group label is bounded by the caller to the gate
  * allowlist plus OTHER_GROUP (always mode=shadow), so a new newsgroup can
- * never add a series. One INCRBY per label pair per pass that matched; a
- * Redis outage only loses counts, never stops release processing.
+ * never add a series. The rule label is one of RULES. One INCRBY per label
+ * set per pass that matched; a Redis outage only loses counts, never stops
+ * release processing. hex_single keeps its pre-rule Redis keys so its
+ * counts carry over.
  */
 final class ReleaseShapeGateTelemetry
 {
@@ -24,17 +26,27 @@ final class ReleaseShapeGateTelemetry
     /** @var list<string> */
     public const MODES = ['shadow', 'enforce'];
 
+    public const RULE_HEX_SINGLE = 'hex_single';
+
+    public const RULE_POSTER_RAR = 'poster_rar';
+
+    /** @var list<string> */
+    public const RULES = [self::RULE_HEX_SINGLE, self::RULE_POSTER_RAR];
+
     private const string KEY_PREFIX = 'metrics:release_shape_gate:collections:';
 
-    public function record(string $group, string $mode, int $count): bool
+    public function record(string $group, string $mode, int $count, string $rule = self::RULE_HEX_SINGLE): bool
     {
-        if ($count < 1 || ! \in_array($mode, self::MODES, true) || ! $this->validGroup($group)) {
+        if ($count < 1
+            || ! \in_array($mode, self::MODES, true)
+            || ! \in_array($rule, self::RULES, true)
+            || ! $this->validGroup($group)) {
             return false;
         }
 
         try {
             $store = $this->store();
-            $key = $this->key($group, $mode);
+            $key = $this->key($group, $mode, $rule);
             if ($store->increment($key, $count) === false) {
                 $store->forever($key, $count);
             }
@@ -49,8 +61,12 @@ final class ReleaseShapeGateTelemetry
      * @param  list<string>  $groups
      * @return array{available: bool, groups: array<string, array<string, int>>}
      */
-    public function snapshot(array $groups): array
+    public function snapshot(array $groups, string $rule = self::RULE_HEX_SINGLE): array
     {
+        if (! \in_array($rule, self::RULES, true)) {
+            return ['available' => false, 'groups' => []];
+        }
+
         $groups = array_values(array_filter(
             array_unique(array_map('strtolower', $groups)),
             fn (string $group): bool => $this->validGroup($group),
@@ -60,7 +76,7 @@ final class ReleaseShapeGateTelemetry
             $keys = [];
             foreach ($groups as $group) {
                 foreach (self::MODES as $mode) {
-                    $keys[] = $this->key($group, $mode);
+                    $keys[] = $this->key($group, $mode, $rule);
                 }
             }
             $values = $keys === [] ? [] : $this->store()->many($keys);
@@ -68,7 +84,7 @@ final class ReleaseShapeGateTelemetry
             $snapshot = [];
             foreach ($groups as $group) {
                 foreach (self::MODES as $mode) {
-                    $snapshot[$group][$mode] = (int) ($values[$this->key($group, $mode)] ?? 0);
+                    $snapshot[$group][$mode] = (int) ($values[$this->key($group, $mode, $rule)] ?? 0);
                 }
             }
 
@@ -83,9 +99,11 @@ final class ReleaseShapeGateTelemetry
         return Cache::store((string) config('nntmux.distributed_lock_store', 'redis'));
     }
 
-    private function key(string $group, string $mode): string
+    private function key(string $group, string $mode, string $rule): string
     {
-        return self::KEY_PREFIX.rawurlencode(strtolower($group)).':'.$mode;
+        $prefix = $rule === self::RULE_HEX_SINGLE ? self::KEY_PREFIX : self::KEY_PREFIX.'rule:'.$rule.':';
+
+        return $prefix.rawurlencode(strtolower($group)).':'.$mode;
     }
 
     private function validGroup(string $group): bool

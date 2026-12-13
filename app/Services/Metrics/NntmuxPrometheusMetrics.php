@@ -1448,38 +1448,51 @@ class NntmuxPrometheusMetrics
     }
 
     /**
-     * Pre-release shape gate matches; group is the gate allowlist or "other".
+     * Pre-release shape gate matches, per rule; group is that rule's allowlist
+     * or "other".
      *
      * @return list<string>
      */
     private function releaseShapeGateTelemetryMetrics(): array
     {
-        $groups = array_values(array_unique(array_filter(array_map(
-            static fn (mixed $group): string => strtolower(trim((string) $group)),
-            (array) config('nntmux.release_shape_gate_groups', []),
-        ))));
-        if (count($groups) > 16) {
-            $groups = [];
+        $groupsByRule = [
+            ReleaseShapeGateTelemetry::RULE_HEX_SINGLE => (array) config('nntmux.release_shape_gate_groups', []),
+            ReleaseShapeGateTelemetry::RULE_POSTER_RAR => (array) config('nntmux.release_poster_gate_groups', []),
+        ];
+        $snapshots = [];
+        $available = true;
+        foreach ($groupsByRule as $rule => $configured) {
+            $groups = array_values(array_unique(array_filter(array_map(
+                static fn (mixed $group): string => strtolower(trim((string) $group)),
+                $configured,
+            ))));
+            if (count($groups) > 16) {
+                $groups = [];
+            }
+            $groups[] = ReleaseShapeGateTelemetry::OTHER_GROUP;
+            $snapshots[$rule] = $this->releaseShapeGateTelemetry->snapshot($groups, $rule);
+            $available = $available && $snapshots[$rule]['available'];
         }
-        $groups[] = ReleaseShapeGateTelemetry::OTHER_GROUP;
-        $snapshot = $this->releaseShapeGateTelemetry->snapshot($groups);
         $lines = [
             '# HELP nntmux_release_shape_gate_telemetry_available Whether the resettable Redis-backed release shape-gate counters were readable.',
             '# TYPE nntmux_release_shape_gate_telemetry_available gauge',
-            $this->metric('nntmux_release_shape_gate_telemetry_available', $snapshot['available'] ? 1 : 0),
-            '# HELP nntmux_release_shape_gate_total Ready collections the pre-release shape gate matched and kept (mode=shadow) or rejected (mode=enforce), by gate-allowlisted group or "other" (always shadow), since the Redis telemetry cache was created.',
+            $this->metric('nntmux_release_shape_gate_telemetry_available', $available ? 1 : 0),
+            '# HELP nntmux_release_shape_gate_total Ready collections the pre-release shape gate matched and kept (mode=shadow) or rejected (mode=enforce), by rule (hex_single, poster_rar) and that rule\'s allowlisted group or "other" (always shadow), since the Redis telemetry cache was created.',
             '# TYPE nntmux_release_shape_gate_total counter',
         ];
-        if (! $snapshot['available']) {
+        if (! $available) {
             return $lines;
         }
 
-        foreach ($snapshot['groups'] as $group => $modes) {
-            foreach ($modes as $mode => $count) {
-                $lines[] = $this->metric('nntmux_release_shape_gate_total', $count, [
-                    'group' => $group,
-                    'mode' => $mode,
-                ]);
+        foreach ($snapshots as $rule => $snapshot) {
+            foreach ($snapshot['groups'] as $group => $modes) {
+                foreach ($modes as $mode => $count) {
+                    $lines[] = $this->metric('nntmux_release_shape_gate_total', $count, [
+                        'group' => $group,
+                        'mode' => $mode,
+                        'rule' => $rule,
+                    ]);
+                }
             }
         }
 

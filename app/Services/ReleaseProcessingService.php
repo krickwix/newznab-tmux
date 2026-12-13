@@ -543,8 +543,9 @@ final class ReleaseProcessingService
             ->all();
 
         $rejected = array_values(array_unique([...$rejected, ...$par2Only]));
-        // Shape gate (audit it7 R7-1): shadow only counts; enforce adds the
-        // single-file hex junk ids to the same rejected set and delete path.
+        // Shape gate (audit it7 R7-1 hex_single, it9 poster_rar): shadow only
+        // counts; enforce adds the matched ids to the same rejected set and
+        // delete path.
         $shapeRejected = $this->releaseShapeGate->reject(array_values(array_diff($collectionIds, $rejected)));
         $rejected = array_values(array_unique([...$rejected, ...$shapeRejected]));
         if ($rejected !== []) {
