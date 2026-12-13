@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Services\Binaries\BinariesConfig;
 use App\Services\Binaries\BinaryHandler;
 use App\Services\Binaries\CollectionHandler;
+use App\Services\Binaries\DeferredPartRecounts;
 use App\Services\Binaries\HeaderParser;
 use App\Services\Binaries\HeaderStorageService;
 use App\Services\Binaries\HeaderStorageTransaction;
@@ -251,7 +252,15 @@ class BinariesStorageInternalsTest extends TestCase
 
     public function test_part_recount_reads_parts_without_locks_and_never_lowers_a_count(): void
     {
-        $handler = new BinaryHandler;
+        DeferredPartRecounts::resetProcessState();
+        $noRedis = new DeferredPartRecounts(static fn (): object => new class
+        {
+            public function __call(string $method, array $arguments): mixed
+            {
+                return [];
+            }
+        });
+        $handler = new BinaryHandler($noRedis);
         $this->setPrivateProperty($handler, 'touchedBinaryIds', [9 => true, 7 => true]);
 
         DB::shouldReceive('getDriverName')->once()->andReturn('mariadb');
@@ -266,6 +275,19 @@ class BinariesStorageInternalsTest extends TestCase
             ->andReturn([
                 (object) ['binaries_id' => 7, 'parts' => 3, 'bytes' => 300],
                 (object) ['binaries_id' => 9, 'parts' => 1, 'bytes' => 50],
+            ]);
+        // Non-locking read of the current counters: only rows below the
+        // fresh count are locked and updated.
+        DB::shouldReceive('select')
+            ->once()
+            ->with(
+                Mockery::on(static fn (string $sql): bool => str_starts_with($sql, 'SELECT id, currentparts, partsize FROM binaries')
+                    && ! str_contains($sql, 'FOR UPDATE')),
+                [7, 9],
+            )
+            ->andReturn([
+                (object) ['id' => 7, 'currentparts' => 2, 'partsize' => 200],
+                (object) ['id' => 9, 'currentparts' => 0, 'partsize' => 0],
             ]);
         DB::shouldReceive('beginTransaction')->once();
         DB::shouldReceive('select')

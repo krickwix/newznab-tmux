@@ -602,6 +602,19 @@ return [
     // Singleton names one (poster, [k/N], total parts) group needs before it is flagged.
     'ingest_junk_filter_min_names' => filter_var(env('NNTMUX_INGEST_JUNK_FILTER_MIN_NAMES'), FILTER_VALIDATE_INT, ['options' => ['default' => 5, 'min_range' => 2]]),
 
+    // Post-commit binaries part recount (BinaryHandler::syncPartCounts). Rows
+    // another transaction holds are deferred (DeferredPartRecounts), retried
+    // wait-free on later recounts, and only force-updated with a blocking
+    // statement once deferred this long, under a short lock wait timeout.
+    'ingest_recount_defer_max_seconds' => filter_var(env('NNTMUX_BINARIES_RECOUNT_DEFER_MAX_SECONDS'), FILTER_VALIDATE_INT, ['options' => ['default' => 300, 'min_range' => 0]]),
+    'ingest_recount_force_lock_wait_seconds' => filter_var(env('NNTMUX_BINARIES_RECOUNT_FORCE_LOCK_WAIT_SECONDS'), FILTER_VALIDATE_INT, ['options' => ['default' => 3, 'min_range' => 1, 'max_range' => 50]]),
+    // Ids per wait-free recount transaction: bounds how long parts inserts of
+    // other chunks can wait on the rows it holds.
+    'ingest_recount_batch_size' => filter_var(env('NNTMUX_BINARIES_RECOUNT_BATCH_SIZE'), FILTER_VALIDATE_INT, ['options' => ['default' => 200, 'min_range' => 1, 'max_range' => 500]]),
+    // Deferred ids retried, and overdue ids forced, per recount call.
+    'ingest_recount_retry_limit' => filter_var(env('NNTMUX_BINARIES_RECOUNT_RETRY_LIMIT'), FILTER_VALIDATE_INT, ['options' => ['default' => 500, 'min_range' => 0]]),
+    'ingest_recount_force_limit' => filter_var(env('NNTMUX_BINARIES_RECOUNT_FORCE_LIMIT'), FILTER_VALIDATE_INT, ['options' => ['default' => 20, 'min_range' => 0]]),
+
     // Temporary companion to the above (design section 4): on a key miss, look
     // up the LEGACY `name . partCount` key and adopt that collection, so a
     // posting that was mid-flight when the flag flipped keeps landing where its
