@@ -55,7 +55,7 @@ final class BinaryHandler
     /** @var array<int, true> Header indexes skipped because their binary overflowed */
     private array $overflowSkippedIndexes = [];
 
-    public function __construct() {}
+    public function __construct(private ?DeferredPartRecounts $deferredRecounts = null) {}
 
     /**
      * The binary identity a header resolves to inside its collection.
@@ -683,9 +683,27 @@ final class BinaryHandler
      * would race once they stop serialising on the parent row. GREATEST()
      * keeps the counter monotonic as before (purges that drop parts never
      * lowered it), and stops a recount whose snapshot predates another
-     * chunk's commit from undoing that chunk's own, later recount. A recount
-     * missed because the process died between commit and this call is
-     * repaired by the next chunk that touches the same binary.
+     * chunk's commit from undoing that chunk's own, later recount.
+     *
+     * It never waits on a row lock (v318 did, ~356 waits/min): rows another
+     * transaction holds are skipped (SKIP LOCKED) and DEFERRED, not updated
+     * with a blocking statement. Why deferring loses nothing:
+     *  - The holder is almost always a chunk transaction writing parts of
+     *    the same file (prelockForPartWrites() X-locks the binary for the
+     *    whole chunk). That chunk recounts the binary after ITS commit,
+     *    with a fresh snapshot that already contains our committed parts.
+     *  - Any other holder (another worker's recount whose snapshot may
+     *    predate our commit, a purge, ...) is covered by the retry: deferred
+     *    ids sit in DeferredPartRecounts (process-local + shared Redis set),
+     *    and every later call, in any worker, recounts them from parts and
+     *    applies them wait-free again.
+     *  - An id still deferred after ingest_recount_defer_max_seconds gets one
+     *    blocking autocommit UPDATE under a short innodb_lock_wait_timeout;
+     *    on timeout it stays deferred. That statement holds no other lock,
+     *    so it cannot close a cycle.
+     * A recount missed because the process died between commit and this call
+     * (or Redis was down and the process exited) is repaired by the next
+     * chunk that touches the same binary, as before.
      *
      * Failure here never rolls anything back -- the parts are committed --
      * so it is retried, then logged.
@@ -693,21 +711,75 @@ final class BinaryHandler
     public function syncPartCounts(int $chunkSize = self::MAX_SQL_ROWS_PER_STATEMENT): bool
     {
         $ids = array_keys(array_diff_key($this->touchedBinaryIds, $this->overflowedBinaryIds));
-        if ($ids === []) {
-            return true;
-        }
-
-        sort($ids, SORT_NUMERIC);
-        $chunkSize = max(1, min($chunkSize, self::MAX_SQL_ROWS_PER_STATEMENT));
         $driver = DB::getDriverName();
 
+        if ($driver === 'sqlite') {
+            return $ids === [] || $this->syncPartCountsSqlite($ids);
+        }
+
+        $deferred = $this->deferredRecounts();
+        $retryIds = $deferred->retryCandidates((int) config('nntmux.ingest_recount_retry_limit', 500));
+        $all = array_values(array_unique(array_merge($ids, $retryIds)));
+        $stats = ['binaries' => \count($ids), 'retried' => \count($retryIds), 'resolved' => 0, 'deferred' => 0, 'forced' => 0, 'force_timeouts' => 0];
+
+        sort($all, SORT_NUMERIC);
+        $batch = max(1, min($chunkSize, (int) config('nntmux.ingest_recount_batch_size', 200), self::MAX_SQL_ROWS_PER_STATEMENT));
+        $retrySet = array_fill_keys($retryIds, true);
+
         try {
-            foreach (array_chunk($ids, $chunkSize) as $chunk) {
-                $this->runBinaryWriteWithRetry(fn (): bool => $this->syncPartCountChunk($driver, $chunk));
+            foreach (array_chunk($all, $batch) as $chunk) {
+                [$done, $skipped] = $this->runBinaryWriteWithRetry(fn (): array => $this->syncPartCountChunk($chunk));
+                $resolved = array_values(array_filter($done, static fn (int $id): bool => isset($retrySet[$id])));
+                $deferred->resolve($resolved);
+                $deferred->defer($skipped);
+                $stats['resolved'] += \count($resolved);
+                $stats['deferred'] += \count($skipped);
+            }
+
+            $this->forceOverdueRecounts($deferred, $stats);
+        } catch (Throwable $e) {
+            // Keep this batch's binaries for a later retry instead of
+            // waiting for the next chunk that happens to touch them.
+            $deferred->defer($ids);
+            Log::warning('Binary part-count recount failed after commit', [
+                'driver' => $driver,
+                'binaries' => \count($all),
+                'exception' => $e::class,
+                'message' => $e->getMessage(),
+            ]);
+
+            return false;
+        } finally {
+            if ($stats['retried'] + $stats['deferred'] + $stats['forced'] + $stats['force_timeouts'] > 0) {
+                Log::info('Binary part-count recount deferrals', $stats + ['pending_local' => $deferred->localCount()]);
+            }
+        }
+
+        return true;
+    }
+
+    /** The queue state is process-wide; the instance only carries the Redis seam. */
+    private function deferredRecounts(): DeferredPartRecounts
+    {
+        return $this->deferredRecounts ??= new DeferredPartRecounts;
+    }
+
+    /** @param  list<int>  $ids */
+    private function syncPartCountsSqlite(array $ids): bool
+    {
+        sort($ids, SORT_NUMERIC);
+        try {
+            foreach (array_chunk($ids, self::MAX_SQL_ROWS_PER_STATEMENT) as $chunk) {
+                foreach ($this->countParts($chunk) as $id => [$parts, $bytes]) {
+                    DB::statement(
+                        'UPDATE binaries SET currentparts = MAX(currentparts, ?), partsize = MAX(partsize, ?) WHERE id = ?',
+                        [$parts, $bytes, $id],
+                    );
+                }
             }
         } catch (Throwable $e) {
             Log::warning('Binary part-count recount failed after commit', [
-                'driver' => $driver,
+                'driver' => 'sqlite',
                 'binaries' => \count($ids),
                 'exception' => $e::class,
                 'message' => $e->getMessage(),
@@ -719,57 +791,62 @@ final class BinaryHandler
         return true;
     }
 
-    /** @param  list<int>  $ids */
-    private function syncPartCountChunk(string $driver, array $ids): bool
+    /**
+     * A plain SELECT: a consistent, non-locking read under any isolation
+     * level. Folding it into UPDATE ... JOIN parts would, at the session's
+     * default REPEATABLE READ, take shared next-key locks across each
+     * binary's part range and block the inserts of every other chunk.
+     *
+     * @param  list<int>  $ids
+     * @return array<int, array{0:int,1:int}> binaries id => [parts, bytes], ascending
+     */
+    private function countParts(array $ids): array
     {
         $placeholders = implode(',', array_fill(0, \count($ids), '?'));
-
-        // A plain SELECT: a consistent, non-locking read under any isolation
-        // level. Folding it into UPDATE ... JOIN parts would, at the session's
-        // default REPEATABLE READ, take shared next-key locks across each
-        // binary's part range and block the inserts of every other chunk.
-        $counts = DB::select(
+        $byId = [];
+        foreach (DB::select(
             "SELECT binaries_id, COUNT(*) AS parts, COALESCE(SUM(size), 0) AS bytes FROM parts WHERE binaries_id IN ({$placeholders}) GROUP BY binaries_id ORDER BY binaries_id",
             $ids,
-        );
-        if ($counts === []) {
-            return true;
-        }
-
-        if ($driver === 'sqlite') {
-            foreach ($counts as $row) {
-                DB::statement(
-                    'UPDATE binaries SET currentparts = MAX(currentparts, ?), partsize = MAX(partsize, ?) WHERE id = ?',
-                    [(int) $row->parts, (int) $row->bytes, (int) $row->binaries_id],
-                );
-            }
-
-            return true;
-        }
-
-        /** @var array<int, array{0:int,1:int}> $byId */
-        $byId = [];
-        foreach ($counts as $row) {
+        ) as $row) {
             $byId[(int) $row->binaries_id] = [(int) $row->parts, (int) $row->bytes];
         }
 
-        $skipped = $this->syncPartCountsWithoutWaiting($byId);
+        return $byId;
+    }
 
-        // Rows another transaction holds right now (typically a chunk that is
-        // writing the same file). One autocommit statement per row: it may
-        // wait, but it holds no other binaries lock while waiting, so it can
-        // never close a lock cycle with a chunk transaction.
-        foreach ($skipped as $id) {
-            [$parts, $bytes] = $byId[$id];
-            // Idempotent: a failure here makes syncPartCounts() retry the
-            // whole chunk, which recounts and reapplies GREATEST().
-            DB::statement(
-                'UPDATE binaries SET currentparts = GREATEST(currentparts, ?), partsize = GREATEST(partsize, ?) WHERE id = ?',
-                [$parts, $bytes, $id],
-            );
+    /**
+     * @param  list<int>  $ids  ascending
+     * @return array{0: list<int>, 1: list<int>} [ids that need nothing more, ids skipped because locked]
+     */
+    private function syncPartCountChunk(array $ids): array
+    {
+        $counts = $this->countParts($ids);
+
+        // Non-locking read of the current counters: rows already at (or past)
+        // the fresh count need no X lock at all. This is most retried ids --
+        // the chunk that held them has recounted since -- and it keeps the
+        // wait-free transaction, which parts inserts can wait on, minimal.
+        // A stale snapshot can only show LOWER values, so it never skips a
+        // needed update.
+        $need = [];
+        if ($counts !== []) {
+            $placeholders = implode(',', array_fill(0, \count($counts), '?'));
+            foreach (DB::select(
+                "SELECT id, currentparts, partsize FROM binaries WHERE id IN ({$placeholders})",
+                array_keys($counts),
+            ) as $row) {
+                $id = (int) $row->id;
+                if ($counts[$id][0] > (int) $row->currentparts || $counts[$id][1] > (int) $row->partsize) {
+                    $need[$id] = $counts[$id];
+                }
+            }
         }
+        ksort($need, SORT_NUMERIC);
 
-        return true;
+        // Ids without parts or without a binaries row (purged) need nothing.
+        $skipped = $need === [] ? [] : $this->syncPartCountsWithoutWaiting($need);
+
+        return [array_values(array_diff($ids, $skipped)), $skipped];
     }
 
     /**
@@ -782,7 +859,7 @@ final class BinaryHandler
      * break. SKIP LOCKED makes this side wait-free, so the cycle cannot form.
      *
      * @param  array<int, array{0:int,1:int}>  $byId  binaries id => [parts, bytes], ascending ids
-     * @return list<int> ids that were locked by another transaction and still need an update
+     * @return list<int> ids that were locked by another transaction (or deleted meanwhile)
      */
     private function syncPartCountsWithoutWaiting(array $byId): array
     {
@@ -821,9 +898,56 @@ final class BinaryHandler
             throw $e;
         }
 
-        // Also returns ids deleted since the count was read (not lockable);
-        // their single-row UPDATE matches nothing, which is harmless.
+        // A row deleted since the read is deferred too; its retry finds no
+        // parts (or no row) and resolves it.
         return array_values(array_diff($ids, $locked));
+    }
+
+    /**
+     * Deferred too long: one blocking autocommit UPDATE per id, each allowed
+     * to wait only ingest_recount_force_lock_wait_seconds. Stops at the first
+     * timeout (the id stays deferred) so waits cannot stack up in one call.
+     *
+     * @param  array<string, int>  $stats
+     */
+    private function forceOverdueRecounts(DeferredPartRecounts $deferred, array &$stats): void
+    {
+        $ids = $deferred->overdue(
+            (int) config('nntmux.ingest_recount_defer_max_seconds', 300),
+            (int) config('nntmux.ingest_recount_force_limit', 20),
+        );
+        // Never inside a caller's transaction: its locks would be held
+        // across the wait.
+        if ($ids === [] || DB::transactionLevel() > 0) {
+            return;
+        }
+
+        sort($ids, SORT_NUMERIC);
+        $counts = $this->countParts($ids);
+        $deferred->resolve(array_values(array_diff($ids, array_keys($counts))));
+
+        $previous = DB::selectOne('SELECT @@SESSION.innodb_lock_wait_timeout AS t');
+        DB::statement('SET SESSION innodb_lock_wait_timeout = '.max(1, (int) config('nntmux.ingest_recount_force_lock_wait_seconds', 3)));
+        try {
+            foreach ($counts as $id => [$parts, $bytes]) {
+                try {
+                    DB::update(
+                        'UPDATE binaries SET currentparts = GREATEST(currentparts, ?), partsize = GREATEST(partsize, ?) WHERE id = ?',
+                        [$parts, $bytes, $id],
+                    );
+                } catch (Throwable $e) {
+                    if (! TransientHeaderStorageFailure::is($e)) {
+                        throw $e;
+                    }
+                    $stats['force_timeouts']++;
+                    break;
+                }
+                $deferred->resolve([$id]);
+                $stats['forced']++;
+            }
+        } finally {
+            DB::statement('SET SESSION innodb_lock_wait_timeout = '.max(1, (int) ($previous->t ?? 50)));
+        }
     }
 
     /**
