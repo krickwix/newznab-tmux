@@ -489,13 +489,6 @@ class PipelineSnapshotRepository
             $ages['nzbs'] = 0;
         }
         $now = time();
-        [$rates, $ewma, $projectionEwma, $growthWindow] = $this->rates($backlogs, $previous);
-        // The growth every pressure signal projects with: the windowed level
-        // delta (default) or, with NNTMUX_ORCHESTRATOR_PROJECTION_MODE=ewma,
-        // exactly the previous behaviour -- the fast EWMA here and the slow
-        // projection EWMA in the adaptive planner.
-        $deltaProjection = self::projectionMode() === 'delta';
-        $pressureGrowth = $deltaProjection ? $growthWindow['growth'] : $ewma;
         $physicalCapacityHigh = $this->physicalCapacityHigh(
             $physicalParts,
             $binariesBacklog,
@@ -503,12 +496,7 @@ class PipelineSnapshotRepository
             $totalCollections,
             $recoverySourceCollections,
         );
-        $high = $physicalCapacityHigh || $this->pressure->isHigh($backlogs, $ages, $pressureGrowth);
-        $windowLow = $this->window->collectionsLow();
-        $lowClassifier = $windowLow === null
-            ? $this->pressure
-            : $this->pressure->withLowWatermarks(['collections' => $windowLow, 'collections_total' => $windowLow]);
-        $low = ! $physicalCapacityHigh && $lowClassifier->isLow($backlogs, $pressureGrowth);
+        $pressure = $this->pressureSignals($backlogs, $ages, $previous, $physicalCapacityHigh);
         $workerTelemetry = (new DistributedWorkerTelemetry)->snapshot(['releases'], (float) $now);
         // Unavailable telemetry is not a zero counter. Reading it as one reports
         // a false zero yield, and persisting that zero would make the next
@@ -540,8 +528,8 @@ class PipelineSnapshotRepository
             databaseCpuSafe: $signals['cpu_safe'],
             databaseWaitsSafe: $database['database_waits_safe'],
             storageSafe: $signals['storage_safe'],
-            highPressure: $high,
-            lowPressure: $low,
+            highPressure: $pressure['high'],
+            lowPressure: $pressure['low'],
             providerAvailable: $backfillGroup !== '',
             cursorAvailable: $backfillGroup !== '',
             currentGroupsAvailable: (bool) ($pipeline->current_groups ?? false),
@@ -557,8 +545,8 @@ class PipelineSnapshotRepository
             oldestCollectionAgeSeconds: $ages['collections'],
             oldestReleaseAgeSeconds: $ages['releases'],
             oldestNzbAgeSeconds: $ages['nzbs'],
-            backlogRatesPerMinute: $rates,
-            backlogEwmaPerMinute: $ewma,
+            backlogRatesPerMinute: $pressure['rates'],
+            backlogEwmaPerMinute: $pressure['ewma'],
             backfillGroup: $backfillGroup,
             backfillCursor: (int) ($backfillTarget['cursor'] ?? 0),
             backfillYieldNzbsPer10k: $historyIsProven ? (float) ($targetHistory['ewma_nzbs_per_10k'] ?? 0.0) : 0.0,
@@ -588,7 +576,9 @@ class PipelineSnapshotRepository
             databaseSoftBreachStreak: $database['database_soft_breach_streak'],
             databaseAdmissionSafe: $databaseAdmissionSafe,
             schedulablePartsBacklog: $schedulableParts,
-            schedulableBinariesBacklog: $schedulableBinaries,
+            // The same figure the classifier read in pressureSignals(): the
+            // planner and the global high/low flag must never disagree on it.
+            schedulableBinariesBacklog: $backlogs['binaries'],
             schedulableCollectionsBacklog: $schedulableCollections,
             releaseYieldPerMinute: $releaseYield,
             releaseCreatedTotal: $releaseCreatedTotal,
@@ -598,10 +588,10 @@ class PipelineSnapshotRepository
             profileOverride: $profileOverride,
             safetySampleSource: $signals['sample_source'] ?? 'live',
             safetySampleAgeSeconds: $signals['sample_age_seconds'] ?? 0,
-            backlogProjectionEwmaPerMinute: $projectionEwma,
+            backlogProjectionEwmaPerMinute: $pressure['projection_ewma'],
             releaseCreatedSamples: $releaseCreatedSamples,
-            backlogPressureGrowthPerMinute: $deltaProjection ? $growthWindow['growth'] : [],
-            backlogGrowthSamples: $growthWindow['samples'],
+            backlogPressureGrowthPerMinute: $pressure['planner_growth'],
+            backlogGrowthSamples: $pressure['growth_samples'],
         );
     }
 
@@ -1869,6 +1859,56 @@ class PipelineSnapshotRepository
     private function minimumBackfillRangeArticles(): int
     {
         return max(1, (int) config('nntmux.safe_backfill_min_articles', 100));
+    }
+
+    /**
+     * Rates, growth and the global high/low pressure flag, from ONE set of
+     * backlog levels.
+     *
+     * $backlogs is the single source of the levels: the classifier reads it
+     * here, the rates and growth ring are persisted from it, and capture()
+     * hands the same binaries figure (in-flight excluded) and the same
+     * windowed growth to the adaptive planner through the snapshot. Feeding
+     * the classifier anything else left it at ~0.67 + EWMA noise on v319
+     * (pressure=high on 79% of cycles, backfill denied on 22 of 28) while
+     * the planner read 0.29.
+     *
+     * In delta mode (default) both read the windowed level delta; in ewma
+     * mode the classifier reads the fast EWMA and planner_growth is empty so
+     * the planner falls back to the slow projection EWMA -- exactly v319.
+     *
+     * @param  array<string, int>  $backlogs
+     * @param  array<string, int>  $ages
+     * @param  array<string, mixed>|null  $previous
+     * @return array{
+     *     rates: array<string, float>,
+     *     ewma: array<string, float>,
+     *     projection_ewma: array<string, float>,
+     *     planner_growth: array<string, float>,
+     *     growth_samples: list<array{0: int, 1: array<string, int>}>,
+     *     high: bool,
+     *     low: bool
+     * }
+     */
+    private function pressureSignals(array $backlogs, array $ages, ?array $previous, bool $physicalCapacityHigh): array
+    {
+        [$rates, $ewma, $projectionEwma, $growthWindow] = $this->rates($backlogs, $previous);
+        $deltaProjection = self::projectionMode() === 'delta';
+        $pressureGrowth = $deltaProjection ? $growthWindow['growth'] : $ewma;
+        $windowLow = $this->window->collectionsLow();
+        $lowClassifier = $windowLow === null
+            ? $this->pressure
+            : $this->pressure->withLowWatermarks(['collections' => $windowLow, 'collections_total' => $windowLow]);
+
+        return [
+            'rates' => $rates,
+            'ewma' => $ewma,
+            'projection_ewma' => $projectionEwma,
+            'planner_growth' => $deltaProjection ? $growthWindow['growth'] : [],
+            'growth_samples' => $growthWindow['samples'],
+            'high' => $physicalCapacityHigh || $this->pressure->isHigh($backlogs, $ages, $pressureGrowth),
+            'low' => ! $physicalCapacityHigh && $lowClassifier->isLow($backlogs, $pressureGrowth),
+        ];
     }
 
     /**
