@@ -5,6 +5,10 @@ namespace Tests\Unit\Binaries;
 use App\Services\Binaries\HeaderParser;
 use App\Services\Binaries\PerArticleObfuscationDetector;
 use App\Services\BlacklistService;
+use App\Services\Metrics\IngestJunkFilterTelemetry;
+use Illuminate\Log\Events\MessageLogged;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Log;
 use Tests\TestCase;
 
@@ -17,6 +21,114 @@ use Tests\TestCase;
 class PerArticleObfuscationFilterTest extends TestCase
 {
     private int $article = 166107901000;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        config(['nntmux.distributed_lock_store' => 'array']);
+        Cache::store('array')->flush();
+    }
+
+    public function test_single_article_hex_bin_bursts_are_never_flagged(): void
+    {
+        // Audit it2 J1: `<12hex>@<12hex>.invalid` posts ~30 one-part
+        // `[001/001] "<hex>.bin" yEnc (1/1)` files in a burst. Each is
+        // complete on arrival and becomes a cat-20 release.
+        $headers = [];
+        for ($i = 0; $i < 30; $i++) {
+            $headers[] = $this->header('02bc37d8412c@d3b11c3a9f01.invalid', \sprintf('[001/001] "%s.bin" yEnc (1/1)', bin2hex(random_bytes(16))));
+        }
+
+        $result = $this->parser(HeaderParser::JUNK_FILTER_ENFORCE)->parse($headers, 'alt.binaries.boneless');
+
+        self::assertSame(0, $result['junkFiltered']);
+        self::assertSame(0, $result['junkDropped']);
+        self::assertCount(30, $result['headers']);
+        $atFloor = (new HeaderParser($this->noBlacklist(), null, HeaderParser::JUNK_FILTER_ENFORCE, 2))->parse($headers, 'alt.binaries.boneless');
+        self::assertSame(0, $atFloor['junkFiltered'], 'not even at the K=2 floor');
+    }
+
+    public function test_boneless_bob_shapes_are_still_flagged_after_the_single_part_guard(): void
+    {
+        $headers = array_merge(
+            $this->junk(8, 'bob@home.com', 16, 62, 1286),
+            $this->junk(6, 'bob@news.in', 3, 41, 251),
+            // two-part files are still in scope (22d5ed... `[001/002]` style)
+            $this->junk(5, '22d5ed455022@bb440f91ae9e.invalid', 1, 2, 2),
+        );
+
+        $result = $this->parser(HeaderParser::JUNK_FILTER_ENFORCE)->parse($headers, 'alt.binaries.boneless');
+
+        self::assertSame(19, $result['junkFiltered']);
+        self::assertSame(19, $result['junkDropped']);
+        self::assertCount(0, $result['headers']);
+    }
+
+    public function test_enforce_drops_only_in_allowlisted_groups_and_is_shadow_elsewhere(): void
+    {
+        $logged = [];
+        Event::listen(MessageLogged::class, static function (MessageLogged $event) use (&$logged): void {
+            if ($event->message === 'ingest per-article junk filter') {
+                $logged[] = $event->context;
+            }
+        });
+        $parser = new HeaderParser($this->noBlacklist(), null, HeaderParser::JUNK_FILTER_ENFORCE, 5, ['Alt.Binaries.Boneless ']);
+
+        $boneless = $parser->parse($this->junk(7, 'bob@home.com', 16, 62, 1286), 'alt.binaries.boneless');
+        self::assertSame('enforce', $boneless['junkFilterMode']);
+        self::assertSame(7, $boneless['junkFiltered']);
+        self::assertSame(7, $boneless['junkDropped']);
+        self::assertCount(0, $boneless['headers']);
+
+        $parser->reset();
+        $other = $parser->parse($this->junk(7, 'bob@home.com', 16, 62, 1286), 'alt.binaries.hdtv.x264');
+        self::assertSame('shadow', $other['junkFilterMode']);
+        self::assertSame(7, $other['junkFiltered']);
+        self::assertSame(0, $other['junkDropped']);
+        self::assertCount(7, $other['headers']);
+
+        self::assertCount(2, $logged);
+        self::assertSame(['enforce', 'alt.binaries.boneless', 7], [$logged[0]['mode'], $logged[0]['group'], $logged[0]['dropped']]);
+        self::assertSame(['shadow', 'alt.binaries.hdtv.x264', 7], [$logged[1]['mode'], $logged[1]['group'], $logged[1]['would_drop']]);
+    }
+
+    public function test_an_empty_allowlist_means_enforce_drops_nowhere(): void
+    {
+        $parser = new HeaderParser($this->noBlacklist(), null, HeaderParser::JUNK_FILTER_ENFORCE, 5, []);
+
+        $result = $parser->parse($this->junk(9, 'bob@home.com', 16, 62, 1286), 'alt.binaries.boneless');
+
+        self::assertSame('shadow', $result['junkFilterMode']);
+        self::assertSame(9, $result['junkFiltered']);
+        self::assertCount(9, $result['headers']);
+    }
+
+    public function test_actions_are_counted_per_bounded_group_and_mode(): void
+    {
+        $telemetry = new IngestJunkFilterTelemetry;
+        $parser = new HeaderParser($this->noBlacklist(), null, HeaderParser::JUNK_FILTER_ENFORCE, 5, ['alt.binaries.boneless'], $telemetry);
+
+        $parser->parse($this->junk(7, 'bob@home.com', 16, 62, 1286), 'alt.binaries.boneless');
+        $parser->reset();
+        $parser->parse($this->junk(5, 'bob@home.com', 16, 62, 1286), 'alt.binaries.boneless');
+        $parser->reset();
+        $parser->parse($this->junk(6, 'bob@home.com', 16, 62, 1286), 'alt.binaries.hdtv.x264');
+        $parser->reset();
+        $parser->parse($this->junk(3, 'bob@home.com', 16, 62, 1286), 'alt.binaries.boneless'); // below K: no record
+
+        self::assertSame([
+            'available' => true,
+            'groups' => [
+                'alt.binaries.boneless' => ['shadow' => 0, 'enforce' => 12],
+                'other' => ['shadow' => 6, 'enforce' => 0],
+            ],
+        ], $telemetry->snapshot(['alt.binaries.boneless', 'other']));
+    }
+
+    public function test_enforce_groups_config_defaults_to_boneless(): void
+    {
+        self::assertSame(['alt.binaries.boneless'], config('nntmux.ingest_junk_filter_enforce_groups'));
+    }
 
     public function test_shadow_mode_counts_per_article_junk_but_keeps_every_header(): void
     {

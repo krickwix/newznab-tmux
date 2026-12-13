@@ -107,6 +107,7 @@ class NntmuxPrometheusMetrics
         private readonly SplitCollectionTelemetry $splitCollectionTelemetry = new SplitCollectionTelemetry,
         private readonly MetricsRenderCache $renderCache = new MetricsRenderCache,
         private readonly SlowGaugeCache $slowGaugeCache = new SlowGaugeCache,
+        private readonly IngestJunkFilterTelemetry $junkFilterTelemetry = new IngestJunkFilterTelemetry,
     ) {}
 
     private function schemaCached(string $key, callable $probe): bool
@@ -218,6 +219,7 @@ class NntmuxPrometheusMetrics
                 $this->orchestratorMetrics(),
                 $this->workerTelemetryMetrics(),
                 $this->splitCollectionTelemetryMetrics(),
+                $this->junkFilterTelemetryMetrics(),
                 $this->lockMetrics(),
             );
             $lines[] = 'nntmux_metric_scrape_success 1';
@@ -1380,6 +1382,45 @@ class NntmuxPrometheusMetrics
                     $snapshot['groups'][$group][$decision] ?? 0,
                     ['group' => $group, 'result' => $decision],
                 );
+            }
+        }
+
+        return $lines;
+    }
+
+    /**
+     * Per-article junk filter actions; group is the enforce allowlist or "other".
+     *
+     * @return list<string>
+     */
+    private function junkFilterTelemetryMetrics(): array
+    {
+        $groups = array_values(array_unique(array_filter(array_map(
+            static fn (mixed $group): string => strtolower(trim((string) $group)),
+            (array) config('nntmux.ingest_junk_filter_enforce_groups', []),
+        ))));
+        if (count($groups) > 16) {
+            $groups = [];
+        }
+        $groups[] = IngestJunkFilterTelemetry::OTHER_GROUP;
+        $snapshot = $this->junkFilterTelemetry->snapshot($groups);
+        $lines = [
+            '# HELP nntmux_ingest_junk_filter_telemetry_available Whether the resettable Redis-backed ingest junk-filter counters were readable.',
+            '# TYPE nntmux_ingest_junk_filter_telemetry_available gauge',
+            $this->metric('nntmux_ingest_junk_filter_telemetry_available', $snapshot['available'] ? 1 : 0),
+            '# HELP nntmux_ingest_junk_filtered_total Articles the per-article junk filter flagged and kept (mode=shadow) or dropped (mode=enforce), by enforce-allowlisted group or "other", since the Redis telemetry cache was created.',
+            '# TYPE nntmux_ingest_junk_filtered_total counter',
+        ];
+        if (! $snapshot['available']) {
+            return $lines;
+        }
+
+        foreach ($snapshot['groups'] as $group => $modes) {
+            foreach ($modes as $mode => $count) {
+                $lines[] = $this->metric('nntmux_ingest_junk_filtered_total', $count, [
+                    'group' => $group,
+                    'mode' => $mode,
+                ]);
             }
         }
 

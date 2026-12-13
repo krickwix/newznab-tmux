@@ -7,6 +7,7 @@ namespace Tests\Unit\Services\Metrics;
 use App\Models\Category;
 use App\Services\Distributed\DistributedJobCatalog;
 use App\Services\Metrics\DistributedWorkerTelemetry;
+use App\Services\Metrics\IngestJunkFilterTelemetry;
 use App\Services\Metrics\MetricsRenderCache;
 use App\Services\Metrics\NntmuxPrometheusMetrics;
 use App\Services\Metrics\SplitCollectionTelemetry;
@@ -805,6 +806,33 @@ class NntmuxPrometheusMetricsTest extends TestCase
             $output,
         );
         self::assertStringNotContainsString('collection_id=', $output);
+    }
+
+    public function test_junk_filter_counter_is_zero_safe_and_bounded_to_the_enforce_allowlist(): void
+    {
+        config([
+            'nntmux.distributed_lock_store' => 'array',
+            'nntmux.ingest_junk_filter_enforce_groups' => ['alt.binaries.boneless'],
+        ]);
+        Cache::store('array')->flush();
+        $telemetry = new IngestJunkFilterTelemetry;
+        $telemetry->record('alt.binaries.boneless', 'enforce', 9000);
+        $telemetry->record('other', 'shadow', 12);
+
+        $metrics = new NntmuxPrometheusMetrics(
+            new DistributedWorkerTelemetry,
+            new DistributedJobCatalog,
+            new SplitCollectionTelemetry,
+            junkFilterTelemetry: $telemetry,
+        );
+        $method = (new ReflectionClass($metrics))->getMethod('junkFilterTelemetryMetrics');
+        $output = implode("\n", $method->invoke($metrics));
+
+        self::assertStringContainsString('nntmux_ingest_junk_filter_telemetry_available 1', $output);
+        self::assertStringContainsString('nntmux_ingest_junk_filtered_total{group="alt.binaries.boneless",mode="enforce"} 9000', $output);
+        self::assertStringContainsString('nntmux_ingest_junk_filtered_total{group="alt.binaries.boneless",mode="shadow"} 0', $output);
+        self::assertStringContainsString('nntmux_ingest_junk_filtered_total{group="other",mode="shadow"} 12', $output);
+        self::assertSame(4, substr_count($output, "\nnntmux_ingest_junk_filtered_total{"));
     }
 
     public function test_build_and_nzb_worker_config_are_exported_without_dynamic_labels(): void

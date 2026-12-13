@@ -601,6 +601,14 @@ return [
     'ingest_junk_filter_mode' => strtolower(trim((string) env('NNTMUX_INGEST_JUNK_FILTER_MODE', 'shadow'))),
     // Singleton names one (poster, [k/N], total parts) group needs before it is flagged.
     'ingest_junk_filter_min_names' => filter_var(env('NNTMUX_INGEST_JUNK_FILTER_MIN_NAMES'), FILTER_VALIDATE_INT, ['options' => ['default' => 5, 'min_range' => 2]]),
+    // Comma list of groups where mode=enforce really drops; every other group
+    // stays shadow (count + log, keep). Blank or unset => alt.binaries.boneless.
+    // These names are also the only `group` labels of
+    // nntmux_ingest_junk_filtered_total (everything else is group="other").
+    'ingest_junk_filter_enforce_groups' => array_values(array_unique(array_filter(array_map(
+        static fn (string $group): string => strtolower(trim($group)),
+        explode(',', trim((string) env('NNTMUX_INGEST_JUNK_FILTER_ENFORCE_GROUPS')) ?: 'alt.binaries.boneless'),
+    )))),
 
     // Post-commit binaries part recount (BinaryHandler::syncPartCounts). Rows
     // another transaction holds are deferred (DeferredPartRecounts), retried
