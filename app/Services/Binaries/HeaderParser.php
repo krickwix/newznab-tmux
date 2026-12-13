@@ -29,8 +29,14 @@ final class HeaderParser
     /** Articles the junk filter flagged (shadow) or dropped (enforce) in this batch. */
     private int $junkFiltered = 0;
 
-    /** Articles the junk filter actually removed from this batch (enforce, allowlisted group). */
+    /** Articles the junk filter actually removed from this batch (enforce, allowlisted group), all rules. */
     private int $junkDropped = 0;
+
+    /** Articles the shape rules (JunkShapeDetector) flagged in this batch, on top of $junkFiltered. */
+    private int $junkShapesFiltered = 0;
+
+    /** @var array<string, int> flagged articles per rule in this batch */
+    private array $junkFilteredByRule = [];
 
     public const JUNK_FILTER_OFF = 'off';
 
@@ -41,6 +47,11 @@ final class HeaderParser
     private string $junkFilterMode;
 
     private PerArticleObfuscationDetector $junkDetector;
+
+    /** Own mode for the JunkShapeDetector rules, so they can shadow while poster_slot enforces. */
+    private string $junkShapesMode;
+
+    private JunkShapeDetector $junkShapeDetector;
 
     /**
      * Groups where enforce really drops (lower-case names, as keys). In every
@@ -54,6 +65,7 @@ final class HeaderParser
 
     /**
      * @param  list<string>|null  $junkFilterEnforceGroups  null = config('nntmux.ingest_junk_filter_enforce_groups')
+     * @param  string|null  $junkShapesMode  null = config('nntmux.ingest_junk_filter_shapes_mode')
      */
     public function __construct(
         ?BlacklistService $blacklistService = null,
@@ -62,14 +74,18 @@ final class HeaderParser
         ?int $junkFilterMinNames = null,
         ?array $junkFilterEnforceGroups = null,
         ?IngestJunkFilterTelemetry $junkTelemetry = null,
+        ?string $junkShapesMode = null,
+        ?JunkShapeDetector $junkShapeDetector = null,
     ) {
         $this->blacklistService = $blacklistService ?? new BlacklistService;
         $this->obfuscatedSubjectNormalizer = $obfuscatedSubjectNormalizer ?? new ObfuscatedSubjectNormalizer;
 
-        $mode = strtolower(trim((string) ($junkFilterMode ?? self::configValue('nntmux.ingest_junk_filter_mode', self::JUNK_FILTER_SHADOW))));
-        $this->junkFilterMode = \in_array($mode, [self::JUNK_FILTER_OFF, self::JUNK_FILTER_SHADOW, self::JUNK_FILTER_ENFORCE], true)
-            ? $mode
-            : self::JUNK_FILTER_SHADOW;
+        $this->junkFilterMode = self::normalizeMode($junkFilterMode ?? self::configValue('nntmux.ingest_junk_filter_mode', self::JUNK_FILTER_SHADOW));
+        $this->junkShapesMode = self::normalizeMode($junkShapesMode ?? self::configValue('nntmux.ingest_junk_filter_shapes_mode', self::JUNK_FILTER_SHADOW));
+        $this->junkShapeDetector = $junkShapeDetector ?? new JunkShapeDetector(
+            (int) self::configValue('nntmux.ingest_junk_filter_shapes_min_names', 10),
+            (float) self::configValue('nntmux.ingest_junk_filter_shapes_min_singleton_ratio', 0.9),
+        );
         $this->junkDetector = new PerArticleObfuscationDetector(
             max(2, $junkFilterMinNames ?? (int) self::configValue('nntmux.ingest_junk_filter_min_names', 5))
         );
@@ -91,12 +107,33 @@ final class HeaderParser
      */
     public function junkFilterModeFor(string $groupName): string
     {
-        if ($this->junkFilterMode === self::JUNK_FILTER_ENFORCE
+        return $this->effectiveMode($this->junkFilterMode, $groupName);
+    }
+
+    /** Same per-group degradation for the shape rules' own mode. */
+    public function junkShapesModeFor(string $groupName): string
+    {
+        return $this->effectiveMode($this->junkShapesMode, $groupName);
+    }
+
+    private function effectiveMode(string $mode, string $groupName): string
+    {
+        if ($mode === self::JUNK_FILTER_ENFORCE
             && ! isset($this->junkFilterEnforceGroups[strtolower(trim($groupName))])) {
             return self::JUNK_FILTER_SHADOW;
         }
 
-        return $this->junkFilterMode;
+        return $mode;
+    }
+
+    /** Blank or unknown => shadow. */
+    private static function normalizeMode(mixed $mode): string
+    {
+        $mode = strtolower(trim(\is_scalar($mode) ? (string) $mode : ''));
+
+        return \in_array($mode, [self::JUNK_FILTER_OFF, self::JUNK_FILTER_SHADOW, self::JUNK_FILTER_ENFORCE], true)
+            ? $mode
+            : self::JUNK_FILTER_SHADOW;
     }
 
     /** The parser is also built outside a booted app (plain unit tests). */
@@ -120,6 +157,8 @@ final class HeaderParser
         $this->obfuscationNormalized = 0;
         $this->junkFiltered = 0;
         $this->junkDropped = 0;
+        $this->junkShapesFiltered = 0;
+        $this->junkFilteredByRule = [];
     }
 
     /**
@@ -218,7 +257,8 @@ final class HeaderParser
 
         // Part repair fetches only missing articles: too few to judge, and
         // the purge still covers whatever slips through there.
-        if (! $partRepair && $this->junkFilterMode !== self::JUNK_FILTER_OFF && $parsed !== []) {
+        if (! $partRepair && $parsed !== []
+            && ($this->junkFilterMode !== self::JUNK_FILTER_OFF || $this->junkShapesMode !== self::JUNK_FILTER_OFF)) {
             $parsed = $this->filterPerArticleObfuscation($parsed, $groupName);
         }
 
@@ -233,6 +273,9 @@ final class HeaderParser
             'junkFiltered' => $this->junkFiltered,
             'junkDropped' => $this->junkDropped,
             'junkFilterMode' => $this->junkFilterModeFor($groupName),
+            'junkShapesFiltered' => $this->junkShapesFiltered,
+            'junkShapesMode' => $this->junkShapesModeFor($groupName),
+            'junkFilteredByRule' => $this->junkFilteredByRule,
         ];
     }
 
@@ -242,42 +285,77 @@ final class HeaderParser
      * still in 'received', so the cursor advances past it and it is never
      * queued for part repair. Enforce in any other group acts as shadow.
      *
+     * Rule poster_slot (PerArticleObfuscationDetector) follows
+     * ingest_junk_filter_mode; the JunkShapeDetector rules follow their own
+     * ingest_junk_filter_shapes_mode and only see what poster_slot left.
+     *
      * @param  list<array{header: array<string, mixed>, repaired: bool}>  $parsed
      * @return list<array{header: array<string, mixed>, repaired: bool}>
      */
     private function filterPerArticleObfuscation(array $parsed, string $groupName): array
     {
-        $result = $this->junkDetector->detect(array_column($parsed, 'header'));
-        $this->junkFiltered = \count($result['flagged']);
-        if ($this->junkFiltered === 0) {
+        $headers = array_column($parsed, 'header');
+        $telemetryGroup = isset($this->junkFilterEnforceGroups[strtolower(trim($groupName))])
+            ? strtolower(trim($groupName))
+            : IngestJunkFilterTelemetry::OTHER_GROUP;
+        $drop = [];
+
+        $primary = $this->junkFilterMode === self::JUNK_FILTER_OFF
+            ? ['flagged' => [], 'groups' => []]
+            : $this->junkDetector->detect($headers);
+        $this->junkFiltered = \count($primary['flagged']);
+        if ($this->junkFiltered > 0) {
+            $mode = $this->junkFilterModeFor($groupName);
+            $enforce = $mode === self::JUNK_FILTER_ENFORCE;
+            $this->junkFilteredByRule[IngestJunkFilterTelemetry::RULE_POSTER_SLOT] = $this->junkFiltered;
+            $this->junkTelemetry->record($telemetryGroup, $mode, $this->junkFiltered);
+            Log::info('ingest per-article junk filter', [
+                'mode' => $mode,
+                'group' => $groupName,
+                'articles' => \count($parsed),
+                $enforce ? 'dropped' : 'would_drop' => $this->junkFiltered,
+                'keys' => \count($primary['groups']),
+                'top' => \array_slice($primary['groups'], 0, 3, true),
+            ]);
+            if ($enforce) {
+                $drop = $primary['flagged'];
+            }
+        }
+
+        if ($this->junkShapesMode !== self::JUNK_FILTER_OFF) {
+            $shapes = $this->junkShapeDetector->detect($headers, $primary['flagged']);
+            $this->junkShapesFiltered = \count($shapes['flagged']);
+            if ($this->junkShapesFiltered > 0) {
+                $mode = $this->junkShapesModeFor($groupName);
+                $enforce = $mode === self::JUNK_FILTER_ENFORCE;
+                $byRule = array_count_values($shapes['flagged']);
+                ksort($byRule);
+                foreach ($byRule as $rule => $count) {
+                    $this->junkFilteredByRule[$rule] = $count;
+                    $this->junkTelemetry->record($telemetryGroup, $mode, $count, $rule);
+                }
+                Log::info('ingest junk shape filter', [
+                    'mode' => $mode,
+                    'group' => $groupName,
+                    'articles' => \count($parsed),
+                    $enforce ? 'dropped' : 'would_drop' => $this->junkShapesFiltered,
+                    'rules' => $byRule,
+                    'keys' => \count($shapes['groups']),
+                    'top' => \array_slice($shapes['groups'], 0, 3, true),
+                ]);
+                if ($enforce) {
+                    $drop += array_fill_keys(array_keys($shapes['flagged']), true);
+                }
+            }
+        }
+
+        if ($drop === []) {
             return $parsed;
         }
 
-        $mode = $this->junkFilterModeFor($groupName);
-        $enforce = $mode === self::JUNK_FILTER_ENFORCE;
-        $this->junkTelemetry->record(
-            isset($this->junkFilterEnforceGroups[strtolower(trim($groupName))])
-                ? strtolower(trim($groupName))
-                : IngestJunkFilterTelemetry::OTHER_GROUP,
-            $mode,
-            $this->junkFiltered,
-        );
-        Log::info('ingest per-article junk filter', [
-            'mode' => $mode,
-            'group' => $groupName,
-            'articles' => \count($parsed),
-            $enforce ? 'dropped' : 'would_drop' => $this->junkFiltered,
-            'keys' => \count($result['groups']),
-            'top' => \array_slice($result['groups'], 0, 3, true),
-        ]);
+        $this->junkDropped = \count($drop);
 
-        if (! $enforce) {
-            return $parsed;
-        }
-
-        $this->junkDropped = $this->junkFiltered;
-
-        return array_values(array_diff_key($parsed, $result['flagged']));
+        return array_values(array_diff_key($parsed, $drop));
     }
 
     /**
@@ -317,8 +395,17 @@ final class HeaderParser
     }
 
     /**
-     * Articles the junk filter removed from the last batch (0 unless enforce
-     * applied to its group).
+     * Articles the shape rules (sha1_subject, rotating_slot) flagged in the
+     * last batch, in either mode; not included in getJunkFilteredCount().
+     */
+    public function getJunkShapesFilteredCount(): int
+    {
+        return $this->junkShapesFiltered;
+    }
+
+    /**
+     * Articles the junk filter removed from the last batch, all rules (0
+     * unless enforce applied to its group).
      */
     public function getJunkDroppedCount(): int
     {

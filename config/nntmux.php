@@ -651,6 +651,15 @@ return [
         static fn (string $group): string => strtolower(trim($group)),
         explode(',', trim((string) env('NNTMUX_INGEST_JUNK_FILTER_ENFORCE_GROUPS')) ?: 'alt.binaries.boneless'),
     )))),
+    // Shape rules (JunkShapeDetector: sha1_subject, rotating_slot) have their
+    // own mode so they can shadow while the poster_slot rule above enforces:
+    // off | shadow | enforce, blank or unknown => shadow. Enforce uses the same
+    // group allowlist. Counted as nntmux_ingest_junk_filtered_total{rule=...}.
+    'ingest_junk_filter_shapes_mode' => strtolower(trim((string) env('NNTMUX_INGEST_JUNK_FILTER_SHAPES_MODE', 'shadow'))),
+    // Singleton names a shape key needs before it is flagged (floor 2) ...
+    'ingest_junk_filter_shapes_min_names' => filter_var(env('NNTMUX_INGEST_JUNK_FILTER_SHAPES_MIN_NAMES'), FILTER_VALIDATE_INT, ['options' => ['default' => 10, 'min_range' => 2]]),
+    // ... and the share of the key's articles they must be (clamped 0.5..1).
+    'ingest_junk_filter_shapes_min_singleton_ratio' => filter_var(env('NNTMUX_INGEST_JUNK_FILTER_SHAPES_MIN_SINGLETON_RATIO'), FILTER_VALIDATE_FLOAT, ['options' => ['default' => 0.9, 'min_range' => 0.5, 'max_range' => 1.0]]),
 
     // Post-commit binaries part recount (BinaryHandler::syncPartCounts). Rows
     // another transaction holds are deferred (DeferredPartRecounts), retried

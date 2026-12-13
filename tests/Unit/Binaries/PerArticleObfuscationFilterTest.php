@@ -116,13 +116,13 @@ class PerArticleObfuscationFilterTest extends TestCase
         $parser->reset();
         $parser->parse($this->junk(3, 'bob@home.com', 16, 62, 1286), 'alt.binaries.boneless'); // below K: no record
 
+        $snapshot = $telemetry->snapshot(['alt.binaries.boneless', 'other']);
+        self::assertTrue($snapshot['available']);
         self::assertSame([
-            'available' => true,
-            'groups' => [
-                'alt.binaries.boneless' => ['shadow' => 0, 'enforce' => 12],
-                'other' => ['shadow' => 6, 'enforce' => 0],
-            ],
-        ], $telemetry->snapshot(['alt.binaries.boneless', 'other']));
+            'alt.binaries.boneless' => ['shadow' => 0, 'enforce' => 12],
+            'other' => ['shadow' => 6, 'enforce' => 0],
+        ], $snapshot['groups']);
+        self::assertSame($snapshot['groups'], $snapshot['rules']['poster_slot']);
     }
 
     public function test_enforce_groups_config_defaults_to_boneless(): void
