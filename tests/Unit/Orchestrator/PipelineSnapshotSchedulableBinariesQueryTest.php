@@ -137,12 +137,33 @@ final class PipelineSnapshotSchedulableBinariesQueryTest extends TestCase
             $sql,
             'The (group, stage) lattice the probe iterated must be gone with it.'
         );
-        self::assertStringNotContainsString('FORCE INDEX', $sql);
+        self::assertStringNotContainsString('FORCE INDEX', substr($sql, (int) strpos($sql, 'AS xb')));
         self::assertStringContainsString(
             'COALESCE(TIMESTAMPDIFF(SECOND, MIN(c.dateadded), NOW()), 0) AS oldest_binary_age',
             $sql,
             'oldest_binary_age must stay the single-pass MIN over the join.'
         );
+    }
+
+    public function test_the_inactive_group_branch_pins_collections_to_the_stage0_index_in_both_modes(): void
+    {
+        // Unpinned, this branch flipped to a range + flat BNL plan on
+        // ix_collections_filecheck_filesize_groups and was killed at the 20 s
+        // statement timeout on ~9% of v319 cycles; every completed run used a
+        // ref probe on ix_collections_release_stage0.
+        foreach (['walk', 'legacy'] as $mode) {
+            $sql = $this->currentSql($mode);
+            $branch = substr($sql, (int) strpos($sql, 'FROM usenet_groups g'));
+            $branch = substr($branch, 0, (int) strpos($branch, 'UNION ALL'));
+
+            self::assertStringContainsString(
+                'INNER JOIN collections c FORCE INDEX (ix_collections_release_stage0) ON c.groups_id = g.id',
+                $branch,
+                $mode,
+            );
+            self::assertStringContainsString('WHERE g.active <> 1 AND g.backfill <> 1', $branch, $mode);
+            self::assertSame(1, substr_count($sql, 'ix_collections_release_stage0'), $mode);
+        }
     }
 
     public function test_the_mode_switch_defaults_to_walk_and_only_an_exact_legacy_selects_legacy(): void
@@ -217,6 +238,7 @@ final class PipelineSnapshotSchedulableBinariesQueryTest extends TestCase
             [
                 'STRAIGHT_JOIN ',
                 'FORCE INDEX (ix_collection_dateadded)',
+                'FORCE INDEX (ix_collections_release_stage0)',
                 'TIMESTAMPDIFF(SECOND, (SELECT c.dateadded',
                 'LIMIT 1), NOW())',
                 'GREATEST(',
@@ -228,6 +250,7 @@ final class PipelineSnapshotSchedulableBinariesQueryTest extends TestCase
                 'COALESCE(TIMESTAMPDIFF(SECOND, MIN(c.dateadded), NOW()), 0)',
             ],
             [
+                '',
                 '',
                 '',
                 "strftime('%s', 'now') - strftime('%s', (SELECT c.dateadded",

@@ -26,6 +26,15 @@ class PipelineSnapshotRepository
      * The `sb` derived table of capture()'s pipeline statement, up to its
      * `oba` term, hoisted so the equivalence test can run it beside the join
      * form it replaced. See schedulableBinariesSql() for the oba term.
+     *
+     * The inactive-group branch pins collections to
+     * ix_collections_release_stage0 (groups_id, filecheck, totalfiles, id).
+     * Unpinned, MariaDB 11.8 sometimes chose a range on
+     * ix_collections_filecheck_filesize_groups with a flat BNL join buffer,
+     * re-scanning ~6k collections per buffer fill against all ~111k inactive
+     * groups: on 2026-12-13 that plan was in 47 of 47 slow-log snapshot
+     * statements killed at the 20 s statement timeout (~9% of cycles), and
+     * every one of the 16 that completed used a ref probe on this index.
      */
     private const string SCHEDULABLE_BINARIES_HEAD_SQL = '(SELECT GREATEST(0, CAST(ab.pending AS SIGNED) - CAST(xb.pending AS SIGNED)) AS schedulable_binaries_backlog,
                     GREATEST(0, CAST(ab.parts AS SIGNED) - CAST(xb.parts AS SIGNED)) AS schedulable_parts_backlog,
@@ -40,7 +49,7 @@ class PipelineSnapshotRepository
                         UNION ALL
                         SELECT STRAIGHT_JOIN COUNT(*) AS pending, COALESCE(SUM(b.currentparts), 0) AS parts
                             FROM usenet_groups g
-                            INNER JOIN collections c ON c.groups_id = g.id
+                            INNER JOIN collections c FORCE INDEX (ix_collections_release_stage0) ON c.groups_id = g.id
                             INNER JOIN binaries b ON b.collections_id = c.id
                             WHERE g.active <> 1 AND g.backfill <> 1
                               AND c.filecheck IN (0, 1, 2, 15, 16) AND b.partcheck = 0
