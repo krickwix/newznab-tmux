@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Services\Distributed;
 
 use App\Services\Orchestrator\ControlProfile;
+use App\Services\RemoveCrapWindow;
 use App\Support\HopelessPurgeShard;
 
 class DistributedJobCatalog
@@ -686,9 +687,17 @@ class DistributedJobCatalog
 
         $commands = [];
         foreach ($types as $type) {
+            $arguments = ['--type' => $type, '--time' => '4', '--delete' => true];
+
+            // The REGEXP-only types re-check just the releases added since
+            // their last pass, with a periodic full sweep (RemoveCrapWindow).
+            if (in_array(strtolower($type), RemoveCrapWindow::INCREMENTAL_TYPES, true)) {
+                $arguments['--incremental'] = true;
+            }
+
             $commands[] = [
                 'command' => 'releases:remove-crap',
-                'arguments' => ['--type' => $type, '--time' => '4', '--delete' => true],
+                'arguments' => $arguments,
             ];
         }
 

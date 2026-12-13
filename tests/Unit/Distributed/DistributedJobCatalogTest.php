@@ -668,6 +668,24 @@ class DistributedJobCatalogTest extends TestCase
         self::assertTrue($backfill['lightweight_poll']);
     }
 
+    public function test_custom_removecrap_runs_only_the_regexp_types_incrementally(): void
+    {
+        $plan = (new DistributedJobCatalog)->resolve('removecrap', $this->runVar([
+            'fix_crap_opt' => 'Custom',
+            'fix_crap' => 'blacklist,blfiles,codec,passworded,hashed_unresolved',
+        ]));
+
+        self::assertTrue($plan['enabled']);
+        self::assertSame(['blacklist', 'blfiles', 'codec', 'passworded', 'hashed_unresolved'], $this->argumentValues($plan, '--type'));
+        self::assertSame(['4', '4', '4', '4', '4'], $this->argumentValues($plan, '--time'));
+
+        $incremental = array_map(
+            static fn (array $command): bool => (bool) ($command['arguments']['--incremental'] ?? false),
+            $plan['commands'],
+        );
+        self::assertSame([true, true, true, false, false], $incremental);
+    }
+
     public function test_shadow_mode_preserves_static_timers_but_denies_backfill(): void
     {
         config([

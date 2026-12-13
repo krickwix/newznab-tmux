@@ -13,7 +13,8 @@ class RemoveCrapReleases extends Command
                             {--type= : Type of crap to remove}
                             {--time=full : Time limit in hours or full}
                             {--blacklist-id= : Specific blacklist ID}
-                            {--delete : Actually delete releases}';
+                            {--delete : Actually delete releases}
+                            {--incremental : blacklist/blfiles/codec only: check releases added since the last pass, with a periodic full sweep}';
 
     protected $description = 'Remove crap releases based on various criteria';
 
@@ -35,7 +36,7 @@ class RemoveCrapReleases extends Command
 
         try {
             $remover = new ReleaseRemoverService;
-            $result = $remover->removeCrap($delete, $time, $type, $blacklistId);
+            $result = $remover->removeCrap($delete, $time, $type, $blacklistId, (bool) $this->option('incremental'));
 
             if ($result === true) {
                 return self::SUCCESS;

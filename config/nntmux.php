@@ -66,6 +66,12 @@ return [
     // 35 minutes with bounded per-pass work instead of one unbounded delete on
     // the first run after the age backstop above is enabled.
     'remove_unresolved_hashed_max_per_pass' => max(0, (int) env('NNTMUX_REMOVE_UNRESOLVED_HASHED_MAX_PER_PASS', 0)),
+    // Minutes between full --time window sweeps for the REGEXP-only removecrap
+    // types (blacklist, blfiles, codec) when the lane runs them incrementally.
+    // In between, each pass checks only releases newer than the previous one
+    // instead of re-running ~19 REGEXPs over the whole 4 h window every minute.
+    // Blank env => default; 0 always sweeps the full window, as before.
+    'removecrap_full_sweep_minutes' => filter_var(env('NNTMUX_REMOVECRAP_FULL_SWEEP_MINUTES'), FILTER_VALIDATE_INT, ['options' => ['default' => 60, 'min_range' => 0]]),
     'distributed_nzb_sleep' => (int) env('NNTMUX_DISTRIBUTED_NZB_SLEEP', 60),
     'distributed_nzb_scan_cap' => (int) env('NNTMUX_DISTRIBUTED_NZB_SCAN_CAP', 10000),
     'distributed_nzb_lock_seconds' => (int) env('NNTMUX_DISTRIBUTED_NZB_LOCK_SECONDS', 7200),
@@ -507,6 +513,11 @@ return [
     // nntmux_metric_cache_age_seconds so a reused body is never mistaken for a
     // fresh one. 0 recomputes on every scrape, as before.
     'metrics_render_cache_seconds' => max(0, (int) env('NNTMUX_METRICS_RENDER_CACHE_SECONDS', 60)),
+    // Seconds the exporter reuses slow-moving, expensive gauges (the srrdb
+    // predb_crcs counters: ~2.5 s of MariaDB per computation) independently of
+    // the render cache above. Blank env => default; 0 recomputes them on every
+    // render, as before.
+    'metrics_slow_gauge_cache_seconds' => filter_var(env('NNTMUX_METRICS_SLOW_GAUGE_CACHE_SECONDS'), FILTER_VALIDATE_INT, ['options' => ['default' => 900, 'min_range' => 0]]),
     'allow_large_cbp_fk_restore' => (bool) env('NNTMUX_ALLOW_LARGE_CBP_FK_RESTORE', false),
     'purge_inactive_users' => env('PURGE_INACTIVE_USERS', false),
     'purge_inactive_users_days' => env('PURGE_INACTIVE_USERS_DAYS', 180),

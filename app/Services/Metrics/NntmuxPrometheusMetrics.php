@@ -106,6 +106,7 @@ class NntmuxPrometheusMetrics
         private readonly DistributedJobCatalog $jobCatalog = new DistributedJobCatalog,
         private readonly SplitCollectionTelemetry $splitCollectionTelemetry = new SplitCollectionTelemetry,
         private readonly MetricsRenderCache $renderCache = new MetricsRenderCache,
+        private readonly SlowGaugeCache $slowGaugeCache = new SlowGaugeCache,
     ) {}
 
     private function schemaCached(string $key, callable $probe): bool
@@ -722,39 +723,63 @@ class NntmuxPrometheusMetrics
             '# TYPE nntmux_external_metadata_total gauge',
         ];
 
-        if ($this->tableExists('predb_crcs')) {
-            $lines[] = $this->metric('nntmux_external_metadata_total', (int) DB::table('predb_crcs')->count(), [
+        $hasCrcs = $this->tableExists('predb_crcs');
+        $hasPredb = $this->tableExists('predb');
+
+        if (! $hasCrcs) {
+            return $lines;
+        }
+
+        // Both counters only move when an srrdb import runs, but cost ~2.5 s of
+        // MariaDB time together (COUNT(*) over 7.5M predb_crcs rows plus the
+        // anti-join below), so they are memoised for
+        // metrics_slow_gauge_cache_seconds rather than recomputed on every
+        // render. The key carries the table shape so a migration that adds
+        // predb is not hidden behind an entry computed without it.
+        $counts = $this->slowGaugeCache->remember(
+            'srrdb:'.($hasPredb ? 'with-predb' : 'crcs-only'),
+            fn (): array => $this->srrdbCounts($hasPredb),
+        );
+
+        if (isset($counts['crc_rows'])) {
+            $lines[] = $this->metric('nntmux_external_metadata_total', $counts['crc_rows'], [
                 'source' => 'srrdb',
                 'state' => 'crc_rows',
             ]);
         }
 
-        if ($this->tableExists('predb') && $this->tableExists('predb_crcs')) {
-            // A LEFT JOIN ... IS NULL anti-join rather than the NOT EXISTS this used to be.
-            // Same answer -- both return 19,889 today -- but MariaDB planned the subquery form
-            // as MATERIALIZED, building a temp table from all 2.47M rows of
-            // predb_crcs_predb_id_index on every scrape:
-            //
-            //   1 PRIMARY      predb      ref   ix_predb_source            rows=161,606
-            //   2 MATERIALIZED predb_crcs index predb_crcs_predb_id_index  rows=2,470,209
-            //
-            // The join form uses that index directly with the optimiser's "Not exists" access,
-            // touching ~26 rows per predb row instead: 1,015ms down to 373ms measured on the
-            // live database. This is a query-shape problem, not a missing index -- the index it
-            // needs already existed.
-            $withoutCrc = (int) DB::table('predb as p')
-                ->leftJoin('predb_crcs as c', 'c.predb_id', '=', 'p.id')
-                ->where('p.source', 'srrdb')
-                ->whereNull('c.predb_id')
-                ->count();
-
-            $lines[] = $this->metric('nntmux_external_metadata_total', $withoutCrc, [
+        if (isset($counts['predb_without_crc'])) {
+            $lines[] = $this->metric('nntmux_external_metadata_total', $counts['predb_without_crc'], [
                 'source' => 'srrdb',
                 'state' => 'predb_without_crc',
             ]);
         }
 
         return $lines;
+    }
+
+    /**
+     * @return array<string, int>
+     */
+    private function srrdbCounts(bool $hasPredb): array
+    {
+        $counts = ['crc_rows' => (int) DB::table('predb_crcs')->count()];
+
+        if ($hasPredb) {
+            // A LEFT JOIN ... IS NULL anti-join rather than the NOT EXISTS this used to be.
+            // Same answer, but MariaDB planned the subquery form as MATERIALIZED, building
+            // a temp table from all of predb_crcs_predb_id_index on every scrape. The join
+            // form uses that index directly with the optimiser's "Not exists" access:
+            // 1,015ms down to 373ms measured at 2.47M crc rows (about 1 s again at 7.5M,
+            // hence the memo in externalMetadataMetrics()).
+            $counts['predb_without_crc'] = (int) DB::table('predb as p')
+                ->leftJoin('predb_crcs as c', 'c.predb_id', '=', 'p.id')
+                ->where('p.source', 'srrdb')
+                ->whereNull('c.predb_id')
+                ->count();
+        }
+
+        return $counts;
     }
 
     /**

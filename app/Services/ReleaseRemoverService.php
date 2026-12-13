@@ -95,6 +95,8 @@ class ReleaseRemoverService
 
     private ReleaseImageService $releaseImage;
 
+    private ?RemoveCrapWindow $window = null;
+
     /**
      * Map of removal types to their handler methods.
      *
@@ -195,29 +197,78 @@ class ReleaseRemoverService
      * @param  bool  $delete  Delete the release or just show the result?
      * @param  int|string  $time  Time in hours (to select old releases) or 'full' for no time limit.
      * @param  string  $type  Type of query to run (blacklist, executable, gibberish, etc.) or '' for all
+     * @param  bool  $incremental  For the REGEXP-only types (see RemoveCrapWindow), check only releases
+     *                             newer than the last pass, with a periodic full sweep of the window.
+     *                             Ignored for other types, dry runs, --time=full and a single blacklist id.
      *
      * @throws Exception
      */
-    public function removeCrap(bool $delete, int|string $time, string $type = '', int|string $blacklistID = ''): bool|string
+    public function removeCrap(bool $delete, int|string $time, string $type = '', int|string $blacklistID = '', bool $incremental = false): bool|string
     {
         $timeStart = now();
         $this->delete = $delete;
         $this->blacklistID = $this->formatBlacklistID($blacklistID);
         $type = strtolower(trim($type));
+        $time = trim((string) $time);
 
-        if (! $this->initCrapTime(trim($time), $type)) {
+        $window = null;
+        $plan = null;
+        if ($incremental
+            && $delete
+            && $this->blacklistID === ''
+            && is_numeric($time)
+            && in_array($type, RemoveCrapWindow::INCREMENTAL_TYPES, true)
+        ) {
+            $window = $this->window ?? new RemoveCrapWindow;
+            $plan = $window->plan($type);
+
+            if ($plan['mode'] === 'full' && $plan['extra_hours'] > 0) {
+                // Widened so a release changed late in the window is still
+                // re-checked by this sweep (see RemoveCrapWindow).
+                $time = (string) ((int) ceil((float) $time) + $plan['extra_hours']);
+            }
+        }
+
+        if (! $this->initCrapTime($time, $type)) {
             return $this->returnError();
         }
 
         $this->deletedCount = 0;
 
+        if ($window !== null && $plan !== null && $plan['mode'] === 'incremental') {
+            if ($plan['ceiling_id'] <= (int) $plan['after_id']) {
+                cli()->primary('No releases since the last '.$type.' pass (id '.$plan['after_id'].'); skipping until the next full sweep.', true);
+                $window->commit($type, $plan);
+                $this->logCompletion($timeStart);
+
+                return true;
+            }
+
+            cli()->primary('Incremental '.$type.' pass: releases with id > '.$plan['after_id'].'.', true);
+            $this->crapTime .= ' AND r.id > '.(int) $plan['after_id'];
+        } elseif ($plan !== null) {
+            cli()->primary('Full '.$type.' sweep of the past '.$time.' hour(s).', true);
+        }
+
         if (! $this->executeRemoval($type)) {
             return $this->returnError();
+        }
+
+        if ($window !== null && $plan !== null) {
+            $window->commit($type, $plan);
         }
 
         $this->logCompletion($timeStart);
 
         return true;
+    }
+
+    /**
+     * Test seam for the incremental window.
+     */
+    public function setWindow(RemoveCrapWindow $window): void
+    {
+        $this->window = $window;
     }
 
     /**
@@ -965,8 +1016,8 @@ class ReleaseRemoverService
             FROM releases r
             LEFT JOIN release_files rf ON (r.id = rf.releases_id)
             WHERE r.categories_id BETWEEN %d AND %d
-            AND rf.name REGEXP 'x264.*\\.wmv$'
-            GROUP BY r.id %s",
+            AND rf.name REGEXP 'x264.*\\.wmv$' %s
+            GROUP BY r.id",
             Category::TV_ROOT,
             Category::TV_OTHER,
             $this->crapTime
@@ -1023,7 +1074,8 @@ class ReleaseRemoverService
                 OR rf.name LIKE '%Lesen Sie mir wenn der Film nicht abgespielt.txt%'
                 OR rf.name LIKE '%Lesen Sie mir, wenn der Film nicht starten.txt%'
             )
-            GROUP BY r.id {$this->crapTime}");
+            {$this->crapTime}
+            GROUP BY r.id");
     }
 
     /**
