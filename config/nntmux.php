@@ -95,6 +95,16 @@ return [
     // "i/N" runs this replica as shard i of N (ids with id % N = i), with its
     // own cursor and worker lock. Empty runs one unsharded lane.
     'hopeless_purge_shard' => trim((string) env('NNTMUX_HOPELESS_PURGE_SHARD', '')),
+    // Passes between full sweeps scan only the ids above the lane's
+    // high-water mark. A full sweep over every id still runs on the first
+    // pass in each process and then every this many minutes, for the rare
+    // collection that turns hopeless after it was scanned. 0 = every pass is
+    // a full sweep (the old behaviour). Blank env keeps the default.
+    'hopeless_purge_full_sweep_minutes' => max(0, (int) filter_var(
+        env('NNTMUX_HOPELESS_PURGE_FULL_SWEEP_MINUTES'),
+        FILTER_VALIDATE_INT,
+        ['options' => ['default' => 60]]
+    )),
     // Already-processed rows each name-fixing lane re-checks per run (methods 18
     // and 21), swept behind a cursor. 0 disables revisits.
     'namefix_subject_revisit_limit' => min(5000, max(0, (int) env('NNTMUX_NAMEFIX_SUBJECT_REVISIT_LIMIT', 50))),
