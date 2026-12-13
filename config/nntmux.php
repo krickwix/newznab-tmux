@@ -112,7 +112,16 @@ return [
     // forensic: long enough to inspect a failed generation, short enough that
     // the table cannot grow without bound at 35 rows per 350k permit.
     'backfill_receipt_retention_days' => min(365, max(1, (int) env('NNTMUX_BACKFILL_RECEIPT_RETENTION_DAYS', 14))),
-    'distributed_control_sleep_slice_seconds' => min(10, max(1, (int) env('NNTMUX_DISTRIBUTED_CONTROL_SLEEP_SLICE_SECONDS', 5))),
+    // Responsive inter-pass sleep (releases, binaries, nzb-backlog, backfill):
+    // the sleep is cut into slices; after each one the lane re-reads its
+    // orchestrator timer and lease (one indexed settings SELECT) and wakes
+    // once it has slept the newly published timer. Blank env => default.
+    'distributed_control_sleep_slice_seconds' => filter_var(env('NNTMUX_DISTRIBUTED_CONTROL_SLEEP_SLICE_SECONDS'), FILTER_VALIDATE_INT, ['options' => ['default' => 5, 'min_range' => 1, 'max_range' => 60]]),
+    // Comma list of lanes that keep a plain, uninterruptible sleep.
+    'distributed_responsive_sleep_disabled_lanes' => array_values(array_filter(array_map(
+        'trim',
+        explode(',', (string) env('NNTMUX_DISTRIBUTED_RESPONSIVE_SLEEP_DISABLED_LANES', '')),
+    ))),
     'split_collection_reconcile_groups' => array_values(array_unique(array_filter(array_map(
         'trim',
         explode(',', (string) env('NNTMUX_SPLIT_COLLECTION_RECONCILE_GROUPS', '')),

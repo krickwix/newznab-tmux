@@ -572,51 +572,25 @@ class DistributedJobWorker
     {
         $seconds = max(1, $seconds);
         $output->writeln(sprintf('[%s] sleeping for %d seconds', now()->toDateTimeString(), $seconds));
-        if ($responsiveJob !== 'releases') {
+        if ($responsiveJob === null || ! ResponsiveSleep::enabledFor($responsiveJob)) {
             sleep($seconds);
 
             return;
         }
 
-        $elapsed = 0;
-        $target = $seconds;
-        $sliceSeconds = max(1, min(5, (int) config('nntmux.distributed_control_sleep_slice_seconds', 5)));
-        while ($elapsed < $target) {
-            $slice = min($sliceSeconds, $target - $elapsed);
-            sleep($slice);
-            $elapsed += $slice;
-
-            try {
-                $runVar = $this->monitorService->refreshReleaseControlSettings();
-                $target = $this->responsiveSleepSeconds('releases', $target, $runVar);
-            } catch (Throwable) {
-                // A refresh failure retains the already-selected conservative timer.
-            }
-
-            if ($target === 0 || $elapsed >= $target) {
-                return;
-            }
-        }
-    }
-
-    /** @param array<string, mixed> $runVar */
-    private function responsiveSleepSeconds(string $job, int $original, array $runVar): int
-    {
-        if ($job !== 'releases' || ($runVar['release_controls_fresh'] ?? false) !== true) {
-            return $original;
-        }
-
-        $settings = $runVar['settings'] ?? [];
-        $freshActiveLease = (string) ($settings['orchestrator_mode'] ?? '') === 'active'
-            && (int) ($settings['orchestrator_lease_until'] ?? 0) >= time();
-        if (! $freshActiveLease) {
-            return $original;
-        }
-        if ((int) ($settings['exit'] ?? 0) === 1 || (int) ($settings['releases_run'] ?? 1) === 0) {
-            return 0;
-        }
-
-        return min($original, max(1, (int) ($settings['orchestrator_rel_timer'] ?? $original)));
+        (new ResponsiveSleep)->sleep(
+            $responsiveJob,
+            $seconds,
+            fn (array $keys): array => $this->monitorService->readSleepControlSettings($keys),
+            static function (int $from, int $to) use ($output): void {
+                $output->writeln(sprintf(
+                    '[%s] sleep shortened from %d to %d seconds by orchestrator controls',
+                    now()->toDateTimeString(),
+                    $from,
+                    $to,
+                ));
+            },
+        );
     }
 
     /**

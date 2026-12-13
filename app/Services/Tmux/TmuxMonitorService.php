@@ -42,13 +42,23 @@ class TmuxMonitorService
         'orchestrator_nzb_limit' => 'orchestrator_nzb_limit',
     ];
 
-    /** @var array<string, string> */
-    private const array RELEASE_CONTROL_SETTINGS = [
-        'releases_run' => 'releases_run',
-        'orchestrator_mode' => 'orchestrator_mode',
-        'orchestrator_lease_until' => 'orchestrator_lease_until',
-        'orchestrator_rel_timer' => 'orchestrator_rel_timer',
-        'exit' => 'exit',
+    /**
+     * Rows a sleep-control read must find to be trusted. Everything else a
+     * sleeping lane looks at is optional: `exit` and `releases_run` are
+     * absent on installs that never toggled them, and a missing lane timer
+     * simply means "keep the sleep already chosen".
+     *
+     * @var list<string>
+     */
+    private const array SLEEP_CONTROL_REQUIRED_SETTINGS = [
+        'orchestrator_mode',
+        'orchestrator_lease_until',
+    ];
+
+    /** @var array<string, int> */
+    private const array SLEEP_CONTROL_OPTIONAL_DEFAULTS = [
+        'exit' => 0,
+        'releases_run' => 1,
     ];
 
     protected Tmux $tmux;
@@ -270,22 +280,65 @@ class TmuxMonitorService
     /**
      * Refresh only the controls that can shorten or stop release-worker sleep.
      *
+     * Freshness is judged on the orchestrator mode and lease rows alone. The
+     * live settings table has no `releases_run` row, and requiring all five
+     * keys kept this view permanently stale, so a 180 s fail-safe sleep was
+     * never shortened once the lease came back.
+     *
      * @return array<string, mixed>
      */
     public function refreshReleaseControlSettings(): array
     {
+        $controls = $this->readSleepControlSettings(['releases_run', 'orchestrator_rel_timer']);
+
+        $this->runVar['settings'] = array_replace($this->runVar['settings'] ?? [], $controls['settings']);
+        $this->runVar['release_controls_fresh'] = $controls['fresh'];
+
+        return $this->runVar;
+    }
+
+    /**
+     * One indexed read of the controls a sleeping lane needs to decide
+     * whether it may wake early.
+     *
+     * Only freshly read rows are returned -- never values merged from the
+     * cached monitor view -- so a missing timer row cannot resurrect a stale
+     * timer. Missing optional rows (`exit`, `releases_run`) take their
+     * defaults when requested.
+     *
+     * @param  list<string>  $keys  lane-specific keys to read in addition to mode, lease and exit
+     * @return array{fresh: bool, settings: array<string, mixed>}
+     */
+    public function readSleepControlSettings(array $keys): array
+    {
+        $names = array_values(array_unique(array_merge(
+            self::SLEEP_CONTROL_REQUIRED_SETTINGS,
+            ['exit'],
+            $keys,
+        )));
+
         $settings = Settings::query()
-            ->whereIn('name', array_keys(self::RELEASE_CONTROL_SETTINGS))
+            ->whereIn('name', $names)
             ->get()
             ->mapWithKeys(static fn (Settings $setting): array => [
-                self::RELEASE_CONTROL_SETTINGS[$setting->name] => Settings::convertValue($setting->getRawOriginal('value')),
+                $setting->name => Settings::convertValue($setting->getRawOriginal('value')),
             ])
             ->toArray();
 
-        $this->runVar['settings'] = array_replace($this->runVar['settings'] ?? [], $settings);
-        $this->runVar['release_controls_fresh'] = \count($settings) === \count(self::RELEASE_CONTROL_SETTINGS);
+        $fresh = true;
+        foreach (self::SLEEP_CONTROL_REQUIRED_SETTINGS as $required) {
+            if (! array_key_exists($required, $settings)) {
+                $fresh = false;
+            }
+        }
 
-        return $this->runVar;
+        foreach (self::SLEEP_CONTROL_OPTIONAL_DEFAULTS as $name => $default) {
+            if (in_array($name, $names, true) && ! array_key_exists($name, $settings)) {
+                $settings[$name] = $default;
+            }
+        }
+
+        return ['fresh' => $fresh, 'settings' => $settings];
     }
 
     /**
