@@ -14,8 +14,10 @@ use Throwable;
  * mode=shadow counts articles that were flagged and kept; mode=enforce counts
  * articles that were dropped. The group label is bounded by the caller to the
  * enforce allowlist plus OTHER_GROUP, so a new newsgroup can never add a
- * series. One INCRBY per header batch that flagged anything; a Redis outage
- * only loses counts, never stops ingest.
+ * series. The rule label is bounded to RULES; poster_slot keeps the original
+ * key (and the original snapshot 'groups' shape), so existing counts carry
+ * over. One INCRBY per rule per header batch that flagged anything; a Redis
+ * outage only loses counts, never stops ingest.
  */
 final class IngestJunkFilterTelemetry
 {
@@ -24,17 +26,23 @@ final class IngestJunkFilterTelemetry
     /** @var list<string> */
     public const MODES = ['shadow', 'enforce'];
 
+    /** PerArticleObfuscationDetector (poster, [k/N] slot, parts). */
+    public const RULE_POSTER_SLOT = 'poster_slot';
+
+    /** @var list<string> poster_slot + JunkShapeDetector::RULES */
+    public const RULES = [self::RULE_POSTER_SLOT, 'sha1_subject', 'rotating_slot'];
+
     private const string KEY_PREFIX = 'metrics:ingest_junk_filter:articles:';
 
-    public function record(string $group, string $mode, int $count): bool
+    public function record(string $group, string $mode, int $count, string $rule = self::RULE_POSTER_SLOT): bool
     {
-        if ($count < 1 || ! \in_array($mode, self::MODES, true) || ! $this->validGroup($group)) {
+        if ($count < 1 || ! \in_array($mode, self::MODES, true) || ! \in_array($rule, self::RULES, true) || ! $this->validGroup($group)) {
             return false;
         }
 
         try {
             $store = $this->store();
-            $key = $this->key($group, $mode);
+            $key = $this->key($group, $mode, $rule);
             if ($store->increment($key, $count) === false) {
                 $store->forever($key, $count);
             }
@@ -46,8 +54,11 @@ final class IngestJunkFilterTelemetry
     }
 
     /**
+     * 'groups' is the poster_slot rule (original shape); 'rules' holds every
+     * rule, poster_slot included: rule => group => mode => count.
+     *
      * @param  list<string>  $groups
-     * @return array{available: bool, groups: array<string, array<string, int>>}
+     * @return array{available: bool, groups: array<string, array<string, int>>, rules: array<string, array<string, array<string, int>>>}
      */
     public function snapshot(array $groups): array
     {
@@ -58,23 +69,27 @@ final class IngestJunkFilterTelemetry
 
         try {
             $keys = [];
-            foreach ($groups as $group) {
-                foreach (self::MODES as $mode) {
-                    $keys[] = $this->key($group, $mode);
+            foreach (self::RULES as $rule) {
+                foreach ($groups as $group) {
+                    foreach (self::MODES as $mode) {
+                        $keys[] = $this->key($group, $mode, $rule);
+                    }
                 }
             }
             $values = $keys === [] ? [] : $this->store()->many($keys);
 
-            $snapshot = ['available' => true, 'groups' => []];
-            foreach ($groups as $group) {
-                foreach (self::MODES as $mode) {
-                    $snapshot['groups'][$group][$mode] = (int) ($values[$this->key($group, $mode)] ?? 0);
+            $rules = [];
+            foreach (self::RULES as $rule) {
+                foreach ($groups as $group) {
+                    foreach (self::MODES as $mode) {
+                        $rules[$rule][$group][$mode] = (int) ($values[$this->key($group, $mode, $rule)] ?? 0);
+                    }
                 }
             }
 
-            return $snapshot;
+            return ['available' => true, 'groups' => $rules[self::RULE_POSTER_SLOT] ?? [], 'rules' => $rules];
         } catch (Throwable) {
-            return ['available' => false, 'groups' => []];
+            return ['available' => false, 'groups' => [], 'rules' => []];
         }
     }
 
@@ -83,9 +98,11 @@ final class IngestJunkFilterTelemetry
         return Cache::store((string) config('nntmux.distributed_lock_store', 'redis'));
     }
 
-    private function key(string $group, string $mode): string
+    private function key(string $group, string $mode, string $rule = self::RULE_POSTER_SLOT): string
     {
-        return self::KEY_PREFIX.rawurlencode(strtolower($group)).':'.$mode;
+        $key = self::KEY_PREFIX.rawurlencode(strtolower($group)).':'.$mode;
+
+        return $rule === self::RULE_POSTER_SLOT ? $key : $key.':'.$rule;
     }
 
     private function validGroup(string $group): bool
