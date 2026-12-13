@@ -705,6 +705,22 @@ return [
     // Smallest yEnc part total the rule looks at (floor 2). Prod posts: 39-7490.
     'ingest_junk_filter_invalid_poster_min_parts' => filter_var(env('NNTMUX_INGEST_JUNK_FILTER_INVALID_POSTER_MIN_PARTS'), FILTER_VALIDATE_INT, ['options' => ['default' => 100, 'min_range' => 2]]),
 
+    // Pre-release shape gate (ReleaseShapeGate, in filterReadyCollectionIds):
+    // single-file `[001/001] "<16hex>.bin" yEnc` collections from a
+    // `<12hex>@<12hex>.invalid` poster, under max_bytes, in an allowlisted group.
+    // off | shadow (count + one log line per pass, keep) | enforce (reject via
+    // the existing bounded-filter delete). Blank or unknown => shadow.
+    'release_shape_gate_mode' => strtolower(trim((string) env('NNTMUX_RELEASE_SHAPE_GATE_MODE', 'shadow'))),
+    // Comma list of groups the gate applies to. Blank or unset =>
+    // alt.binaries.boneless. These names are also the only `group` labels of
+    // nntmux_release_shape_gate_total (everything else is group="other").
+    'release_shape_gate_groups' => array_values(array_unique(array_filter(array_map(
+        static fn (string $group): string => strtolower(trim($group)),
+        explode(',', trim((string) env('NNTMUX_RELEASE_SHAPE_GATE_GROUPS')) ?: 'alt.binaries.boneless'),
+    )))),
+    // Collections at or above this size never match (bytes, floor 1).
+    'release_shape_gate_max_bytes' => filter_var(env('NNTMUX_RELEASE_SHAPE_GATE_MAX_BYTES'), FILTER_VALIDATE_INT, ['options' => ['default' => 1048576, 'min_range' => 1]]),
+
     // Post-commit binaries part recount (BinaryHandler::syncPartCounts). Rows
     // another transaction holds are deferred (DeferredPartRecounts), retried
     // wait-free on later recounts, and only force-updated with a blocking

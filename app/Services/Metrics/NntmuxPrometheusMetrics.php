@@ -10,6 +10,7 @@ use App\Services\Distributed\DistributedJobCatalog;
 use App\Services\Nzb\NzbService;
 use App\Services\Orchestrator\WorkerControlPolicy;
 use App\Services\Orchestrator\WorkerControlStateStore;
+use App\Services\Releases\ReleaseShapeGateTelemetry;
 use App\Services\Search\Support\SearchIndexBreaker;
 use Illuminate\Redis\Connections\PhpRedisConnection;
 use Illuminate\Support\Facades\Cache;
@@ -110,6 +111,7 @@ class NntmuxPrometheusMetrics
         private readonly SlowGaugeCache $slowGaugeCache = new SlowGaugeCache,
         private readonly IngestJunkFilterTelemetry $junkFilterTelemetry = new IngestJunkFilterTelemetry,
         private readonly SearchIndexBreaker $searchIndexBreaker = new SearchIndexBreaker,
+        private readonly ReleaseShapeGateTelemetry $releaseShapeGateTelemetry = new ReleaseShapeGateTelemetry,
     ) {}
 
     private function schemaCached(string $key, callable $probe): bool
@@ -222,6 +224,7 @@ class NntmuxPrometheusMetrics
                 $this->workerTelemetryMetrics(),
                 $this->splitCollectionTelemetryMetrics(),
                 $this->junkFilterTelemetryMetrics(),
+                $this->releaseShapeGateTelemetryMetrics(),
                 $this->searchIndexMetrics(),
                 $this->lockMetrics(),
             );
@@ -1430,6 +1433,45 @@ class NntmuxPrometheusMetrics
                         'rule' => $rule,
                     ]);
                 }
+            }
+        }
+
+        return $lines;
+    }
+
+    /**
+     * Pre-release shape gate matches; group is the gate allowlist or "other".
+     *
+     * @return list<string>
+     */
+    private function releaseShapeGateTelemetryMetrics(): array
+    {
+        $groups = array_values(array_unique(array_filter(array_map(
+            static fn (mixed $group): string => strtolower(trim((string) $group)),
+            (array) config('nntmux.release_shape_gate_groups', []),
+        ))));
+        if (count($groups) > 16) {
+            $groups = [];
+        }
+        $groups[] = ReleaseShapeGateTelemetry::OTHER_GROUP;
+        $snapshot = $this->releaseShapeGateTelemetry->snapshot($groups);
+        $lines = [
+            '# HELP nntmux_release_shape_gate_telemetry_available Whether the resettable Redis-backed release shape-gate counters were readable.',
+            '# TYPE nntmux_release_shape_gate_telemetry_available gauge',
+            $this->metric('nntmux_release_shape_gate_telemetry_available', $snapshot['available'] ? 1 : 0),
+            '# HELP nntmux_release_shape_gate_total Ready collections the pre-release shape gate matched and kept (mode=shadow) or rejected (mode=enforce), by gate-allowlisted group or "other" (always shadow), since the Redis telemetry cache was created.',
+            '# TYPE nntmux_release_shape_gate_total counter',
+        ];
+        if (! $snapshot['available']) {
+            return $lines;
+        }
+
+        foreach ($snapshot['groups'] as $group => $modes) {
+            foreach ($modes as $mode => $count) {
+                $lines[] = $this->metric('nntmux_release_shape_gate_total', $count, [
+                    'group' => $group,
+                    'mode' => $mode,
+                ]);
             }
         }
 

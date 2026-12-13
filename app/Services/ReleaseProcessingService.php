@@ -19,6 +19,7 @@ use App\Services\Nzb\NzbService;
 use App\Services\Releases\ReleaseBrowseService;
 use App\Services\Releases\ReleaseDuplicateFinder;
 use App\Services\Releases\ReleaseManagementService;
+use App\Services\Releases\ReleaseShapeGate;
 use App\Services\Releases\SplitCollectionReconciler;
 use App\Support\CollectionRetentionOverrides;
 use App\Support\Data\ProcessReleasesSettings;
@@ -92,6 +93,8 @@ final class ReleaseProcessingService
 
     private readonly HopelessCollectionPurger $hopelessPurger;
 
+    private readonly ReleaseShapeGate $releaseShapeGate;
+
     public function __construct(
         ?NzbService $nzb = null,
         ?ReleaseCleaningService $releaseCleaning = null,
@@ -101,6 +104,7 @@ final class ReleaseProcessingService
         ?CollectionCleanupService $collectionCleanupService = null,
         ?PostProcessService $postProcessService = null,
         ?SplitCollectionReconciler $splitCollectionReconciler = null,
+        ?ReleaseShapeGate $releaseShapeGate = null,
     ) {
         $this->echoCLI = (bool) config('nntmux.echocli');
 
@@ -120,6 +124,7 @@ final class ReleaseProcessingService
         $this->postProcessService = $postProcessService;
         $this->splitCollectionReconciler = $splitCollectionReconciler ?? new SplitCollectionReconciler;
         $this->hopelessPurger = new HopelessCollectionPurger($this->collectionCleanupService);
+        $this->releaseShapeGate = $releaseShapeGate ?? new ReleaseShapeGate;
 
         $this->settings = $this->loadSettings();
         $this->validateSettings();
@@ -538,6 +543,10 @@ final class ReleaseProcessingService
             ->all();
 
         $rejected = array_values(array_unique([...$rejected, ...$par2Only]));
+        // Shape gate (audit it7 R7-1): shadow only counts; enforce adds the
+        // single-file hex junk ids to the same rejected set and delete path.
+        $shapeRejected = $this->releaseShapeGate->reject(array_values(array_diff($collectionIds, $rejected)));
+        $rejected = array_values(array_unique([...$rejected, ...$shapeRejected]));
         if ($rejected !== []) {
             $this->collectionCleanupService->deleteCollectionsAndDescendants(
                 $rejected,
