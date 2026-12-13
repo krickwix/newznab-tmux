@@ -1433,6 +1433,141 @@ final class PipelineSnapshotRepositoryTest extends TestCase
         self::assertTrue($fence->invoke($repository, 1, 1, $gated['ordinary'], $gated['total'], 0));
     }
 
+    public function test_in_flight_boneless_binaries_leave_the_schedulable_binaries_figure(): void
+    {
+        // 2026-12-13 01:13 UTC: ~1,005,000 schedulable binaries, 561,015
+        // in-flight collections holding 563,700 pending binaries (one each).
+        $method = new ReflectionMethod(PipelineSnapshotRepository::class, 'withoutInFlightBinaries');
+
+        self::assertSame(443_985, $method->invoke(null, 1_005_000, 561_015, true));
+        // Rollback switch off: untouched.
+        self::assertSame(1_005_000, $method->invoke(null, 1_005_000, 561_015, false));
+        // Read at different instants: never negative.
+        self::assertSame(0, $method->invoke(null, 1_000, 5_000, true));
+        self::assertSame(1_000, $method->invoke(null, 1_000, -3, true));
+    }
+
+    public function test_a_schema_five_or_other_basis_binaries_reading_cold_starts_the_binaries_rate(): void
+    {
+        config(['nntmux.orchestrator.snapshot_max_age_seconds' => 180, 'nntmux.orchestrator.in_flight_binaries_excluded' => true]);
+        $repository = new PipelineSnapshotRepository(
+            new PrometheusSafetySignalProvider,
+            app(NzbBacklogCreationService::class),
+        );
+        $method = new ReflectionMethod($repository, 'rates');
+        $now = ['parts' => 100, 'binaries' => 440_000, 'collections' => 200_000, 'releases' => 3, 'nzbs' => 4];
+        $previous = [
+            'parts' => 100,
+            'binaries' => 1_000_000,
+            'collections' => 200_000,
+            'releases' => 3,
+            'nzbs' => 4,
+            'ewma_binaries' => 500.0,
+            'projection_ewma_binaries' => 500.0,
+            'observed_at' => time() - 20,
+        ];
+
+        // Without this the first cycle after deploy reads the in-flight pool
+        // leaving the figure as a -1.68M/min drain.
+        foreach ([
+            ['schema_version' => 5],
+            ['schema_version' => 6, 'binaries_in_flight_excluded' => false],
+        ] as $basis) {
+            [$rates, $ewma, $projection] = $method->invoke($repository, $now, [...$previous, ...$basis]);
+            self::assertSame(0.0, $rates['binaries']);
+            self::assertSame(0.0, $ewma['binaries']);
+            self::assertSame(0.0, $projection['binaries']);
+            // Other stages keep their continuity.
+            self::assertEqualsWithDelta(0.0, $rates['collections'], 0.001);
+        }
+
+        [$rates] = $method->invoke($repository, $now, [...$previous, 'schema_version' => 6, 'binaries_in_flight_excluded' => true, 'binaries' => 430_000]);
+        self::assertEqualsWithDelta(30_000.0, $rates['binaries'], 2_000.0);
+    }
+
+    public function test_rates_carry_a_windowed_growth_ring_that_resets_with_the_rates(): void
+    {
+        config([
+            'nntmux.orchestrator.snapshot_max_age_seconds' => 180,
+            'nntmux.orchestrator.projection_window_minutes' => 15,
+            'nntmux.orchestrator.in_flight_binaries_excluded' => true,
+        ]);
+        $repository = new PipelineSnapshotRepository(
+            new PrometheusSafetySignalProvider,
+            app(NzbBacklogCreationService::class),
+        );
+        $method = new ReflectionMethod($repository, 'rates');
+        $now = time();
+        $previous = [
+            'schema_version' => 6,
+            'binaries_in_flight_excluded' => true,
+            'binaries' => 440_000,
+            'observed_at' => $now - 20,
+            'growth_samples' => [[$now - 1_000, ['binaries' => 400_000]], [$now - 300, ['binaries' => 430_000]]],
+        ];
+
+        [, , , $window] = $method->invoke($repository, ['binaries' => 450_000], $previous);
+        // (450k - 400k) x 60 / 1,000 s, from the newest sample >= 15 min old.
+        self::assertEqualsWithDelta(3_000.0, $window['growth']['binaries'], 10.0);
+        self::assertSame($now - 1_000, $window['samples'][0][0]);
+        self::assertSame(450_000, $window['samples'][array_key_last($window['samples'])][1]['binaries']);
+
+        // A restart gap, a schema 5 reading or another binaries basis starts over.
+        foreach ([
+            ['observed_at' => $now - 181],
+            ['schema_version' => 5],
+            ['binaries_in_flight_excluded' => false],
+        ] as $override) {
+            [, , , $window] = $method->invoke($repository, ['binaries' => 450_000], [...$previous, ...$override]);
+            self::assertSame(0.0, $window['growth']['binaries']);
+            self::assertCount(1, $window['samples']);
+        }
+    }
+
+    public function test_projection_mode_defaults_to_delta_and_only_an_exact_ewma_selects_ewma(): void
+    {
+        foreach ([['delta', 'delta'], ['', 'delta'], ['ewmaa', 'delta'], [' EWMA ', 'ewma']] as [$value, $expected]) {
+            config(['nntmux.orchestrator.projection_mode' => $value]);
+            self::assertSame($expected, PipelineSnapshotRepository::projectionMode(), var_export($value, true));
+        }
+
+        $saved = [];
+        foreach (['NNTMUX_ORCHESTRATOR_PROJECTION_MODE', 'NNTMUX_ORCHESTRATOR_PROJECTION_WINDOW_MINUTES'] as $key) {
+            $saved[$key] = getenv($key);
+        }
+        try {
+            $this->setEnvironmentValue('NNTMUX_ORCHESTRATOR_PROJECTION_MODE', null);
+            $this->setEnvironmentValue('NNTMUX_ORCHESTRATOR_PROJECTION_WINDOW_MINUTES', '');
+            $orchestrator = (require base_path('config/nntmux.php'))['orchestrator'];
+            self::assertSame('delta', $orchestrator['projection_mode']);
+            self::assertSame(15, $orchestrator['projection_window_minutes']);
+
+            $this->setEnvironmentValue('NNTMUX_ORCHESTRATOR_PROJECTION_MODE', 'ewma');
+            $this->setEnvironmentValue('NNTMUX_ORCHESTRATOR_PROJECTION_WINDOW_MINUTES', '9999');
+            $orchestrator = (require base_path('config/nntmux.php'))['orchestrator'];
+            self::assertSame('ewma', $orchestrator['projection_mode']);
+            self::assertSame(240, $orchestrator['projection_window_minutes']);
+        } finally {
+            foreach ($saved as $key => $value) {
+                $this->setEnvironmentValue($key, $value === false ? null : $value);
+            }
+        }
+    }
+
+    public function test_config_file_parses_the_in_flight_binaries_switch_tolerantly(): void
+    {
+        $saved = getenv('NNTMUX_ORCHESTRATOR_IN_FLIGHT_BINARIES_EXCLUDED');
+
+        try {
+            foreach ([[null, true], ['', true], ['true', true], ['junk', true], ['false', false], [' OFF ', false], ['0', false]] as [$value, $expected]) {
+                $this->setEnvironmentValue('NNTMUX_ORCHESTRATOR_IN_FLIGHT_BINARIES_EXCLUDED', $value);
+                self::assertSame($expected, (require base_path('config/nntmux.php'))['orchestrator']['in_flight_binaries_excluded'], var_export($value, true));
+            }
+        } finally {
+            $this->setEnvironmentValue('NNTMUX_ORCHESTRATOR_IN_FLIGHT_BINARIES_EXCLUDED', $saved === false ? null : $saved);
+        }
+    }
+
     public function test_in_flight_count_issues_no_query_unless_both_groups_and_minutes_are_set(): void
     {
         DB::shouldReceive('select')->never();
@@ -1548,7 +1683,8 @@ final class PipelineSnapshotRepositoryTest extends TestCase
 
         // +60,000 binaries in 60 s: a single run's burst.
         [$rates, $ewma, $projection] = $method->invoke($repository, ['binaries' => 160_000, 'releases' => 5], [
-            'schema_version' => 5,
+            'schema_version' => 6,
+            'binaries_in_flight_excluded' => true,
             'binaries' => 100_000,
             'releases' => 5,
             'ewma_binaries' => 0.0,

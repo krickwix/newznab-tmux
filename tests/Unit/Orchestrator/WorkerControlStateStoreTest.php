@@ -126,7 +126,8 @@ final class WorkerControlStateStoreTest extends TestCase
         ));
 
         self::assertSame([
-            'schema_version' => 5,
+            'schema_version' => 6,
+            'binaries_in_flight_excluded' => true,
             'parts' => 8,
             'binaries' => 9,
             'collections' => 10,
@@ -141,6 +142,7 @@ final class WorkerControlStateStoreTest extends TestCase
             'release_created_total' => 67,
             'release_yield_per_minute' => 1.5,
             'release_created_samples' => [[1, 60], [7, 67]],
+            'growth_samples' => [],
             'database_deadlocks' => 6,
             'database_current_waits' => 3,
             'database_row_lock_waits' => 81,

@@ -26,6 +26,15 @@ class PipelineSnapshotRepository
      * The `sb` derived table of capture()'s pipeline statement, up to its
      * `oba` term, hoisted so the equivalence test can run it beside the join
      * form it replaced. See schedulableBinariesSql() for the oba term.
+     *
+     * The inactive-group branch pins collections to
+     * ix_collections_release_stage0 (groups_id, filecheck, totalfiles, id).
+     * Unpinned, MariaDB 11.8 sometimes chose a range on
+     * ix_collections_filecheck_filesize_groups with a flat BNL join buffer,
+     * re-scanning ~6k collections per buffer fill against all ~111k inactive
+     * groups: on 2026-12-13 that plan was in 47 of 47 slow-log snapshot
+     * statements killed at the 20 s statement timeout (~9% of cycles), and
+     * every one of the 16 that completed used a ref probe on this index.
      */
     private const string SCHEDULABLE_BINARIES_HEAD_SQL = '(SELECT GREATEST(0, CAST(ab.pending AS SIGNED) - CAST(xb.pending AS SIGNED)) AS schedulable_binaries_backlog,
                     GREATEST(0, CAST(ab.parts AS SIGNED) - CAST(xb.parts AS SIGNED)) AS schedulable_parts_backlog,
@@ -40,7 +49,7 @@ class PipelineSnapshotRepository
                         UNION ALL
                         SELECT STRAIGHT_JOIN COUNT(*) AS pending, COALESCE(SUM(b.currentparts), 0) AS parts
                             FROM usenet_groups g
-                            INNER JOIN collections c ON c.groups_id = g.id
+                            INNER JOIN collections c FORCE INDEX (ix_collections_release_stage0) ON c.groups_id = g.id
                             INNER JOIN binaries b ON b.collections_id = c.id
                             WHERE g.active <> 1 AND g.backfill <> 1
                               AND c.filecheck IN (0, 1, 2, 15, 16) AND b.partcheck = 0
@@ -426,7 +435,11 @@ class PipelineSnapshotRepository
         // was never the same guard, just a quieter one.
         $binariesBacklog = (int) ($pipeline->binaries_backlog ?? 0);
         $schedulableParts = (int) ($pipeline->schedulable_parts_backlog ?? 0);
-        $schedulableBinaries = (int) ($pipeline->schedulable_binaries_backlog ?? 0);
+        $schedulableBinaries = self::withoutInFlightBinaries(
+            (int) ($pipeline->schedulable_binaries_backlog ?? 0),
+            $inFlightCollections,
+            self::binariesExcludeInFlight(),
+        );
         $schedulableCollections = $schedulableCollectionsGated;
         $backlogs = [
             'parts' => $schedulableParts,
@@ -476,7 +489,13 @@ class PipelineSnapshotRepository
             $ages['nzbs'] = 0;
         }
         $now = time();
-        [$rates, $ewma, $projectionEwma] = $this->rates($backlogs, $previous);
+        [$rates, $ewma, $projectionEwma, $growthWindow] = $this->rates($backlogs, $previous);
+        // The growth every pressure signal projects with: the windowed level
+        // delta (default) or, with NNTMUX_ORCHESTRATOR_PROJECTION_MODE=ewma,
+        // exactly the previous behaviour -- the fast EWMA here and the slow
+        // projection EWMA in the adaptive planner.
+        $deltaProjection = self::projectionMode() === 'delta';
+        $pressureGrowth = $deltaProjection ? $growthWindow['growth'] : $ewma;
         $physicalCapacityHigh = $this->physicalCapacityHigh(
             $physicalParts,
             $binariesBacklog,
@@ -484,12 +503,12 @@ class PipelineSnapshotRepository
             $totalCollections,
             $recoverySourceCollections,
         );
-        $high = $physicalCapacityHigh || $this->pressure->isHigh($backlogs, $ages, $ewma);
+        $high = $physicalCapacityHigh || $this->pressure->isHigh($backlogs, $ages, $pressureGrowth);
         $windowLow = $this->window->collectionsLow();
         $lowClassifier = $windowLow === null
             ? $this->pressure
             : $this->pressure->withLowWatermarks(['collections' => $windowLow, 'collections_total' => $windowLow]);
-        $low = ! $physicalCapacityHigh && $lowClassifier->isLow($backlogs, $ewma);
+        $low = ! $physicalCapacityHigh && $lowClassifier->isLow($backlogs, $pressureGrowth);
         $workerTelemetry = (new DistributedWorkerTelemetry)->snapshot(['releases'], (float) $now);
         // Unavailable telemetry is not a zero counter. Reading it as one reports
         // a false zero yield, and persisting that zero would make the next
@@ -581,6 +600,8 @@ class PipelineSnapshotRepository
             safetySampleAgeSeconds: $signals['sample_age_seconds'] ?? 0,
             backlogProjectionEwmaPerMinute: $projectionEwma,
             releaseCreatedSamples: $releaseCreatedSamples,
+            backlogPressureGrowthPerMinute: $deltaProjection ? $growthWindow['growth'] : [],
+            backlogGrowthSamples: $growthWindow['samples'],
         );
     }
 
@@ -1853,7 +1874,12 @@ class PipelineSnapshotRepository
     /**
      * @param  array<string, int>  $now
      * @param  array<string, int|float>|null  $previous
-     * @return array{array<string, float>, array<string, float>, array<string, float>}
+     * @return array{
+     *     array<string, float>,
+     *     array<string, float>,
+     *     array<string, float>,
+     *     array{growth: array<string, float>, samples: list<array{0: int, 1: array<string, int>}>}
+     * }
      */
     private function rates(array $now, ?array $previous): array
     {
@@ -1867,10 +1893,18 @@ class PipelineSnapshotRepository
         $previousFresh = $previous !== null
             && $elapsed >= 1
             && $elapsed <= (int) config('nntmux.orchestrator.snapshot_max_age_seconds', 180);
+        // Schema 6 took the in-flight boneless pool out of the binaries
+        // figure (~560k of ~1.0M on 2026-12-13). A schema 5 reading, or one
+        // taken with the other setting of the switch, is a different
+        // quantity: diffing against it would report the pool as a one-cycle
+        // drain or flood, so the binaries rate cold-starts instead.
+        $binariesBasisMatches = (int) ($previous['schema_version'] ?? 0) >= 6
+            && (bool) ($previous['binaries_in_flight_excluded'] ?? false) === self::binariesExcludeInFlight();
         foreach ($now as $stage => $value) {
             $schedulableStage = in_array($stage, ['parts', 'binaries', 'collections', 'collections_total', 'recovery_sources'], true);
             $previousCompatible = $previousFresh
-                && (! $schedulableStage || (int) ($previous['schema_version'] ?? 0) >= 4);
+                && (! $schedulableStage || (int) ($previous['schema_version'] ?? 0) >= 4)
+                && ($stage !== 'binaries' || $binariesBasisMatches);
             $rate = ! $previousCompatible ? 0.0 : ($value - (int) ($previous[$stage] ?? $value)) * 60 / $elapsed;
             $rates[$stage] = $rate;
             $ewma[$stage] = ! $previousCompatible ? 0.0 : 0.3 * $rate + 0.7 * (float) ($previous['ewma_'.$stage] ?? 0.0);
@@ -1882,7 +1916,27 @@ class PipelineSnapshotRepository
                 : $projectionAlpha * $rate + (1.0 - $projectionAlpha) * (float) ($previous['projection_ewma_'.$stage] ?? 0.0);
         }
 
-        return [$rates, $ewma, $projectionEwma];
+        // The windowed growth keeps its own sample ring, always maintained so
+        // switching NNTMUX_ORCHESTRATOR_PROJECTION_MODE back is warm. Same
+        // freshness bound as the rates: a gap past snapshot_max_age_seconds
+        // (a restart) or a change of binaries basis starts the ring over.
+        $growthWindow = (new BacklogGrowthWindow(
+            60 * $this->boundedIntConfig('projection_window_minutes', 15, 1, 240),
+        ))->advance(
+            $now,
+            $currentTime,
+            $previousFresh && $binariesBasisMatches ? ($previous['growth_samples'] ?? []) : [],
+        );
+
+        return [$rates, $ewma, $projectionEwma, $growthWindow];
+    }
+
+    /** 'delta' (default) or 'ewma'; anything else is delta. */
+    public static function projectionMode(): string
+    {
+        return strtolower(trim((string) config('nntmux.orchestrator.projection_mode', 'delta'))) === 'ewma'
+            ? 'ewma'
+            : 'delta';
     }
 
     /**
@@ -1901,10 +1955,13 @@ class PipelineSnapshotRepository
      * Only the configured groups, only pending filechecks in active or
      * backfill groups (the same population the schedulable and total counts
      * use), and only rows younger than the configured minutes are counted.
-     * Keep the minutes equal to NNTMUX_HOPELESS_PURGE_AGE_MINUTES: shorter
-     * still counts part of the pool, longer would also hide collections the
-     * purge has already declined to delete. Real collections in these groups
-     * are hidden from the gates for at most those minutes.
+     * Set the minutes to NNTMUX_HOPELESS_PURGE_AGE_MINUTES + 2 (one purge
+     * pass): at exactly the purge age a run's burst crossed the boundary
+     * before the purge (every ~31 s per shard) reached it and sat counted as
+     * ordinary for up to a minute, a +25-40k collections sawtooth every ~3
+     * min on 2026-12-13. Much longer would hide collections the purge has
+     * already declined to delete. Real collections in these groups are
+     * hidden from the gates for at most those minutes.
      *
      * Two statements on purpose. Joined to usenet_groups, MariaDB walks
      * ix_collections_release_stage6 end to end (type=index, ~400 ms on 2026-11-27
@@ -1960,6 +2017,38 @@ class PipelineSnapshotRepository
             'schedulable' => max(0, $schedulable - $inFlight),
             'in_flight' => $inFlight,
         ];
+    }
+
+    /**
+     * Whether the in-flight boneless pool is taken out of the schedulable
+     * binaries figure (NNTMUX_ORCHESTRATOR_IN_FLIGHT_BINARIES_EXCLUDED,
+     * default on; false is the no-image rollback).
+     */
+    public static function binariesExcludeInFlight(): bool
+    {
+        return (bool) config('nntmux.orchestrator.in_flight_binaries_excluded', true);
+    }
+
+    /**
+     * Remove the in-flight pool from the schedulable binaries figure.
+     *
+     * Each in-flight collection is a one-article boneless collection holding
+     * one pending binary: measured 2026-12-13 01:13 UTC, 561,015 in-flight
+     * collections held 563,700 partcheck=0 binaries (ratio 1.005), 56% of the
+     * ~1.0M schedulable binaries the pressure signals read. The purge deletes
+     * them at 20 min, so they are not binaries work; counting them made the
+     * guard throttle header ingest in proportion to ingest speed. The
+     * collection count is reused: the exact binaries join costs 2.63 s
+     * against 0.27 s. The raw binaries backlog (physical capacity fence,
+     * dashboards) is untouched.
+     */
+    private static function withoutInFlightBinaries(int $schedulable, int $inFlightCollections, bool $enabled): int
+    {
+        if (! $enabled) {
+            return $schedulable;
+        }
+
+        return max(0, $schedulable - max(0, $inFlightCollections));
     }
 
     private function physicalCapacityHigh(

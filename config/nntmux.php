@@ -278,12 +278,20 @@ return [
         // collections are purge-bound, not backlog. Pending collections in these
         // groups younger than in_flight_collection_minutes are left out of every
         // collection count the gates and pressure read. Set the minutes to
-        // NNTMUX_HOPELESS_PURGE_AGE_MINUTES. Either one empty or 0 disables it.
+        // NNTMUX_HOPELESS_PURGE_AGE_MINUTES + 2 (one purge pass; equal to the
+        // purge age, bursts crossing the boundary read as a collections
+        // sawtooth). Either one empty or 0 disables it.
         'in_flight_collection_groups' => array_values(array_filter(array_map(
             static fn (string $group): string => strtolower(trim($group)),
             explode(',', (string) env('NNTMUX_ORCHESTRATOR_IN_FLIGHT_COLLECTION_GROUPS', ''))
         ))),
         'in_flight_collection_minutes' => min(120, max(0, (int) env('NNTMUX_ORCHESTRATOR_IN_FLIGHT_COLLECTION_MINUTES', 0))),
+        // Also take the in-flight pool out of the schedulable binaries figure
+        // (one pending binary per in-flight collection). Blank or anything
+        // but false/0/off/no means on; false is the no-image rollback.
+        'in_flight_binaries_excluded' => (static fn (mixed $value): bool => is_bool($value)
+            ? $value
+            : ! in_array(strtolower(trim((string) $value)), ['false', '0', 'off', 'no'], true))(env('NNTMUX_ORCHESTRATOR_IN_FLIGHT_BINARIES_EXCLUDED', true)),
         // Admit backfill at neutral pressure when the target's safe quantity
         // (sized from its own learned growth) is at least one 10k task.
         // How far (articles) an active group may trail the server and still
@@ -456,10 +464,23 @@ return [
         // fill cycles and held header ingest at the guard timer (replay of 6 h
         // of live decisions: mean planned sleep 95 s; alpha 0.05 over 60 min:
         // 45 s; over 30 min: 32 s). Only the header timer reads these two keys;
-        // backfill admission (PipelinePressureClassifier) keeps the fast EWMA
-        // and pressure_projection_horizon_minutes. alpha 0.3 + horizon 120
-        // restores the previous behaviour exactly.
+        // backfill admission (PipelinePressureClassifier) keeps
+        // pressure_projection_horizon_minutes. Since projection_mode below
+        // defaults to delta, the slow EWMA is only the projection_mode=ewma
+        // rollback; alpha 0.3 + horizon 120 there restores the pre-#104
+        // header timer exactly.
         'projection_ewma_alpha' => min(1.0, max(0.001, (float) filter_var(env('NNTMUX_ORCHESTRATOR_PROJECTION_EWMA_ALPHA'), FILTER_VALIDATE_FLOAT, ['options' => ['default' => 0.05]]))),
+        // Growth every pressure signal (the adaptive header timer AND the
+        // global high/low classifier) projects with. 'delta' (default): the
+        // level change from the newest snapshot at least
+        // projection_window_minutes old, blind to the 1-3 min ingest bursts
+        // both EWMAs passed through (v319: header timer at 160 s on 49% of
+        // cycles, pressure=high on 79%, while the real backlog was flat).
+        // 'ewma' restores the previous behaviour exactly (slow EWMA above for
+        // the header timer, fast EWMA for the classifier). Blank or anything
+        // else means delta.
+        'projection_mode' => strtolower(trim((string) env('NNTMUX_ORCHESTRATOR_PROJECTION_MODE', 'delta'))) === 'ewma' ? 'ewma' : 'delta',
+        'projection_window_minutes' => min(240, max(1, (int) filter_var(env('NNTMUX_ORCHESTRATOR_PROJECTION_WINDOW_MINUTES'), FILTER_VALIDATE_INT, ['options' => ['default' => 15]]))),
         'adaptive_projection_horizon_minutes' => min(1440, max(1, (int) filter_var(env('NNTMUX_ORCHESTRATOR_ADAPTIVE_PROJECTION_HORIZON_MINUTES'), FILTER_VALIDATE_INT, ['options' => ['default' => 60]]))),
         'body_recovery_source_regex_ids' => array_values(array_map(
             'intval',

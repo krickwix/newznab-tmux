@@ -378,6 +378,34 @@ final class AdaptiveWorkerControlPlannerTest extends TestCase
         self::assertSame(160, $decision->profile->binariesSleepSeconds);
     }
 
+    public function test_windowed_growth_outranks_both_ewmas_when_the_snapshot_carries_it(): void
+    {
+        config(['nntmux.orchestrator.adaptive_projection_horizon_minutes' => 60]);
+        $base = $this->growthSnapshot(binaries: 500_000, fast: 58_000.0, slow: 8_000.0);
+        $withWindow = static fn (float $growth): PipelineSnapshot => new PipelineSnapshot(
+            partsBacklog: $base->partsBacklog,
+            binariesBacklog: $base->binariesBacklog,
+            collectionsBacklog: $base->collectionsBacklog,
+            releasesBacklog: 0,
+            nzbsBacklog: 0,
+            collectionsTotalBacklog: 1_000,
+            backlogEwmaPerMinute: $base->backlogEwmaPerMinute,
+            backlogProjectionEwmaPerMinute: $base->backlogProjectionEwmaPerMinute,
+            backlogPressureGrowthPerMinute: ['parts' => 0.0, 'binaries' => $growth, 'collections' => 0.0, 'collections_total' => 0.0],
+        );
+
+        // The slow EWMA alone: (500k + 8k x 60) / 1M = 0.98, guard.
+        // Flat over the window: 0.5, steady.
+        $decision = (new AdaptiveWorkerControlPlanner)->plan($this->decision(ControlProfile::Fill, false), $withWindow(0.0));
+        self::assertSame(40, $decision->profile->binariesSleepSeconds);
+        self::assertContains('adaptive_binaries_steady', $decision->reasons);
+
+        // A real trend over the window still reaches the guard.
+        $decision = (new AdaptiveWorkerControlPlanner)->plan($this->decision(ControlProfile::Fill, false), $withWindow(7_000.0));
+        self::assertSame(160, $decision->profile->binariesSleepSeconds);
+        self::assertContains('adaptive_binaries_input_guard', $decision->reasons);
+    }
+
     private function growthSnapshot(int $binaries, float $fast, float $slow): PipelineSnapshot
     {
         return new PipelineSnapshot(
