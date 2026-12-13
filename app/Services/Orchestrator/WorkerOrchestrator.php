@@ -551,6 +551,9 @@ class WorkerOrchestrator
                 $this->store->completeBackfillDelayedAttribution((int) $delayedAttributionSettled['generation']);
             }
             $this->store->storeSnapshot($snapshot);
+            if (! $shadow && $snapshot->backfillWindowPause !== null) {
+                $this->publishBackfillWindowPause($snapshot->backfillWindowPause);
+            }
 
             $result = [
                 'leader' => true,
@@ -632,7 +635,10 @@ class WorkerOrchestrator
                 'eligible_nzbs' => $snapshot->eligibleNzbs,
                 'body_recovery_queue' => $snapshot->bodyRecoveryQueueBacklog,
                 'pressure' => $snapshot->highPressure ? 'high' : ($snapshot->lowPressure ? 'low' : 'neutral'),
-                'backfill_window' => (new BackfillWindow)->pausedGroups(),
+                // Groups whose forward fetch the window really pauses this
+                // cycle, and why (open by clock, pause on or off).
+                'backfill_window' => ($snapshot->backfillWindowPause['active'] ?? false) ? (new BackfillWindow)->groups() : [],
+                'backfill_window_pause' => $snapshot->backfillWindowPause,
                 'rates_per_minute' => $snapshot->backlogRatesPerMinute,
                 'ewma_per_minute' => $snapshot->backlogEwmaPerMinute,
                 'projection_ewma_per_minute' => $snapshot->backlogProjectionEwmaPerMinute,
@@ -687,6 +693,24 @@ class WorkerOrchestrator
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * A failed publish only costs the pause: the binaries lane treats a
+     * missing or expired signal as "no pause", so it is not worth failing the
+     * cycle closed for.
+     *
+     * @param  array<string, mixed>  $decision
+     */
+    private function publishBackfillWindowPause(array $decision): void
+    {
+        try {
+            (new BackfillWindowPause)->publish($decision, time());
+        } catch (Throwable $error) {
+            Log::warning('NNTmux worker orchestrator could not publish the backfill window pause', [
+                'error' => $error->getMessage(),
+            ]);
         }
     }
 

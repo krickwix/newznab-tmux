@@ -118,6 +118,11 @@ final readonly class PipelineSnapshot
         // Trailing (observed_at, levels) samples the growth is measured over.
         /** @var list<array{0: int, 1: array<string, int>}> */
         public array $backlogGrowthSamples = [],
+        // This cycle's backfill window pause decision (BackfillWindowPause),
+        // published by the orchestrator. Null when the snapshot was not
+        // captured by the repository: nothing is published then.
+        /** @var array{open: bool, active: bool, reason: string, since: int, empty_streak: int, candidates: int, permit_active: bool, updated_at: int}|null */
+        public ?array $backfillWindowPause = null,
     ) {}
 
     public function withPermitOutcome(
@@ -216,6 +221,7 @@ final readonly class PipelineSnapshot
             releaseCreatedSamples: $this->releaseCreatedSamples,
             backlogPressureGrowthPerMinute: $this->backlogPressureGrowthPerMinute,
             backlogGrowthSamples: $this->backlogGrowthSamples,
+            backfillWindowPause: $this->backfillWindowPause,
         );
     }
 

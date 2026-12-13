@@ -112,6 +112,11 @@ class PipelineSnapshotRepository
 
     private readonly BackfillWindow $window;
 
+    private readonly BackfillWindowPause $windowPause;
+
+    /** Whether this capture's open window really pauses forward fetch. */
+    private bool $windowPauseActive = false;
+
     public function __construct(
         private readonly PrometheusSafetySignalProvider $safety,
         private readonly NzbBacklogCreationService $nzbBacklog,
@@ -120,8 +125,10 @@ class PipelineSnapshotRepository
         ?PipelinePressureClassifier $pressure = null,
         ?BackfillDateEligibilityPolicy $eligibility = null,
         ?BackfillWindow $window = null,
+        ?BackfillWindowPause $windowPause = null,
     ) {
         $this->window = $window ?? new BackfillWindow;
+        $this->windowPause = $windowPause ?? new BackfillWindowPause;
         $this->targets = $targets ?? new BackfillTargetSelector;
         $this->state = $state ?? new WorkerControlStateStore;
         $this->pressure = $pressure ?? new PipelinePressureClassifier;
@@ -251,12 +258,19 @@ class PipelineSnapshotRepository
         // on $binariesBacklog below, and the answer then is a cheaper exact
         // counter, not a wider tolerance.
         // Groups paused by an open backfill window are not forward-fetched, so
-        // their growing gap must not count as unfetched current content.
+        // their growing gap must not count as unfetched current content. The
+        // clock alone no longer pauses them: the window pauses only when
+        // backfill can use it (BackfillWindowPause), and every consumer below
+        // (unfetched count, backfill target, collections low mark) and the
+        // binaries lane follow that one decision.
         // Configured forward-only groups are left out at every hour: they keep
         // their forward fetch but must not hold current_groups false or become
         // the backfill target.
+        $rawBackfillCandidates = null;
+        $windowPause = $this->decideWindowPause($rawBackfillCandidates);
+        $this->windowPauseActive = $windowPause['active'];
         $pausedGroups = self::backfillExcludedGroups(
-            $this->window->pausedGroups(),
+            $this->windowPauseActive ? $this->window->groups() : [],
             (array) config('nntmux.orchestrator.backfill_ignore_forward_groups', []),
         );
         $pausedClause = $pausedGroups === []
@@ -459,7 +473,7 @@ class PipelineSnapshotRepository
         ];
         $freeRun = $profileOverride?->isFreeRunFamily() === true;
         $safeBackfillCandidates = $this->safeBackfillCandidates(
-            self::withoutGroups($this->backfillCandidates(), $pausedGroups),
+            self::withoutGroups($rawBackfillCandidates ?? $this->backfillCandidates(), $pausedGroups),
             $capacityBacklogs,
             $freeRun,
         );
@@ -592,7 +606,42 @@ class PipelineSnapshotRepository
             releaseCreatedSamples: $releaseCreatedSamples,
             backlogPressureGrowthPerMinute: $pressure['planner_growth'],
             backlogGrowthSamples: $pressure['growth_samples'],
+            backfillWindowPause: $windowPause,
         );
+    }
+
+    /**
+     * This cycle's window pause decision. Inside the clock window the
+     * candidate pool is read here, before the scans that depend on the
+     * decision, and handed back for the target selection.
+     *
+     * The pool excludes the window's own groups and the forward-only ones:
+     * the window exists to backfill the other groups, so a window group as a
+     * candidate, or a permit on one, is no reason to pause it.
+     *
+     * @param  list<array{name: string, cursor: int, cursor_postdate: string, remaining_articles: int}>|null  $candidates
+     * @return array{open: bool, active: bool, reason: string, since: int, empty_streak: int, candidates: int, permit_active: bool, updated_at: int}
+     */
+    private function decideWindowPause(?array &$candidates): array
+    {
+        $now = time();
+        if (! $this->window->isOpen($now)) {
+            return $this->windowPause->decide(false, 0, false, null, $now);
+        }
+        $excluded = self::backfillExcludedGroups(
+            $this->window->groups(),
+            (array) config('nntmux.orchestrator.backfill_ignore_forward_groups', []),
+        );
+        $candidates = $this->backfillCandidates();
+        $pool = count(self::withoutGroups($candidates, $excluded));
+        $observedGroup = strtolower(trim((string) ($this->state->permitObservation()['backfill_group'] ?? '')));
+        $pendingGroups = array_diff(
+            array_map(static fn (string $group): string => strtolower($group), $this->state->pendingBackfillDelayedAttributionGroups()),
+            $excluded,
+        );
+        $permitActive = ($observedGroup !== '' && ! in_array($observedGroup, $excluded, true)) || $pendingGroups !== [];
+
+        return $this->windowPause->decide(true, $pool, $permitActive, $this->windowPause->previous(), $now);
     }
 
     /**
@@ -1895,7 +1944,7 @@ class PipelineSnapshotRepository
         [$rates, $ewma, $projectionEwma, $growthWindow] = $this->rates($backlogs, $previous);
         $deltaProjection = self::projectionMode() === 'delta';
         $pressureGrowth = $deltaProjection ? $growthWindow['growth'] : $ewma;
-        $windowLow = $this->window->collectionsLow();
+        $windowLow = $this->windowPauseActive ? $this->window->collectionsLow() : null;
         $lowClassifier = $windowLow === null
             ? $this->pressure
             : $this->pressure->withLowWatermarks(['collections' => $windowLow, 'collections_total' => $windowLow]);
