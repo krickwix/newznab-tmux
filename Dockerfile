@@ -56,6 +56,13 @@ RUN chmod -R 777 /app/storage/
 RUN chmod -R 777 /app/resources/
 RUN chmod -R 777 /app/public/
 
+# CLI-only OPcache file cache (see the comment in the ini). Done after the
+# composer and npm steps so the build itself runs with the old settings.
+COPY ./docker/8.5/php-cli-opcache.ini /usr/local/share/nntmux/php-cli-opcache.ini
+RUN cat "$PHP_INI_DIR/php.ini" /usr/local/share/nntmux/php-cli-opcache.ini > "$PHP_INI_DIR/php-cli.ini" \
+ && chmod 1777 /tmp \
+ && php -r 'exit(ini_get("opcache.enable_cli") === "1" && ini_get("opcache.file_cache") === "/tmp" ? 0 : 1);'
+
 EXPOSE ${APP_PORT:-80}
 
 CMD ["--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
