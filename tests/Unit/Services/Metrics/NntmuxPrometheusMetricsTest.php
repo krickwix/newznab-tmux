@@ -839,8 +839,9 @@ class NntmuxPrometheusMetricsTest extends TestCase
         self::assertStringContainsString('nntmux_ingest_junk_filtered_total{group="alt.binaries.boneless",mode="shadow",rule="sha1_subject"} 700', $output);
         self::assertStringContainsString('nntmux_ingest_junk_filtered_total{group="alt.binaries.boneless",mode="shadow",rule="rotating_slot"} 300', $output);
         self::assertStringNotContainsString('made_up_rule', $output);
-        // 3 rules x (allowlist + other) x 2 modes.
-        self::assertSame(12, substr_count($output, "\nnntmux_ingest_junk_filtered_total{"));
+        self::assertStringContainsString('nntmux_ingest_junk_filtered_total{group="other",mode="shadow",rule="invalid_poster_bigset"} 0', $output);
+        // 4 rules x (allowlist + other) x 2 modes.
+        self::assertSame(16, substr_count($output, "\nnntmux_ingest_junk_filtered_total{"));
     }
 
     public function test_build_and_nzb_worker_config_are_exported_without_dynamic_labels(): void

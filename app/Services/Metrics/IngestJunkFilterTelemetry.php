@@ -30,7 +30,7 @@ final class IngestJunkFilterTelemetry
     public const RULE_POSTER_SLOT = 'poster_slot';
 
     /** @var list<string> poster_slot + JunkShapeDetector::RULES */
-    public const RULES = [self::RULE_POSTER_SLOT, 'sha1_subject', 'rotating_slot'];
+    public const RULES = [self::RULE_POSTER_SLOT, 'sha1_subject', 'rotating_slot', 'invalid_poster_bigset'];
 
     private const string KEY_PREFIX = 'metrics:ingest_junk_filter:articles:';
 

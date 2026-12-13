@@ -689,6 +689,14 @@ return [
     'ingest_junk_filter_shapes_min_names' => filter_var(env('NNTMUX_INGEST_JUNK_FILTER_SHAPES_MIN_NAMES'), FILTER_VALIDATE_INT, ['options' => ['default' => 10, 'min_range' => 2]]),
     // ... and the share of the key's articles they must be (clamped 0.5..1).
     'ingest_junk_filter_shapes_min_singleton_ratio' => filter_var(env('NNTMUX_INGEST_JUNK_FILTER_SHAPES_MIN_SINGLETON_RATIO'), FILTER_VALIDATE_FLOAT, ['options' => ['default' => 0.9, 'min_range' => 0.5, 'max_range' => 1.0]]),
+    // Shape rule invalid_poster_bigset (a.b.multimedia.aviation flood: random
+    // token subject, `<16hex> <32hex@invalid.invalid>` poster, big part total)
+    // has its own mode so it shadows even where the shape rules enforce:
+    // off | shadow | enforce, blank or unknown => shadow; same group allowlist,
+    // same min names / ratio as the shape rules.
+    'ingest_junk_filter_invalid_poster_mode' => strtolower(trim((string) env('NNTMUX_INGEST_JUNK_FILTER_INVALID_POSTER_MODE', 'shadow'))),
+    // Smallest yEnc part total the rule looks at (floor 2). Prod posts: 39-7490.
+    'ingest_junk_filter_invalid_poster_min_parts' => filter_var(env('NNTMUX_INGEST_JUNK_FILTER_INVALID_POSTER_MIN_PARTS'), FILTER_VALIDATE_INT, ['options' => ['default' => 100, 'min_range' => 2]]),
 
     // Post-commit binaries part recount (BinaryHandler::syncPartCounts). Rows
     // another transaction holds are deferred (DeferredPartRecounts), retried
