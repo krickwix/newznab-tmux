@@ -20,6 +20,13 @@ final class NzbBacklogCreationService
     private const int ELIGIBILITY_CHUNK_SIZE = 100;
 
     /**
+     * A single-part release smaller than this is "tiny" for the real-first
+     * NZB order; anything with more than one part, or at least this big, is
+     * real and is offered a batch slot first.
+     */
+    private const int TINY_RELEASE_MAX_BYTES = 1048576;
+
+    /**
      * Release creation's stage 4 acceptance test, character for character.
      *
      * Copied from ReleaseProcessingService::stageFourAcceptable() and pinned
@@ -82,6 +89,12 @@ final class NzbBacklogCreationService
             ->map(static fn ($id): int => (int) $id)
             ->values()
             ->all();
+        if ($this->prioritizesRealReleases()) {
+            $pendingIdValues = $this->realFirst(
+                $this->realPendingIds($groups, $leftGuids, $order, $scanCap),
+                $pendingIdValues,
+            );
+        }
         foreach (array_chunk($pendingIdValues, self::ELIGIBILITY_CHUNK_SIZE) as $pendingIdChunk) {
             $eligibleById = $this->eligibleReleasesByIds($pendingIdChunk, $completion)->keyBy('id');
 
@@ -169,6 +182,72 @@ final class NzbBacklogCreationService
         }
 
         return $eligible;
+    }
+
+    /**
+     * Pending IDs of releases that are not tiny single-part posts, in the
+     * lane's own order.
+     *
+     * A flood of 1-part, sub-MiB releases (boneless cat-20 junk from
+     * <hex>@<hex>.invalid posters, ~2.4k/h from 2026-12-13 04:00 UTC) arrives
+     * faster than the lane's 5-per-run drain, and with --order=desc the
+     * newest junk always sorts ahead of older real releases, which then wait
+     * for the flood to end. Scanning this class first gives real releases the
+     * batch slots; tiny ones still fill whatever slots are left, so they are
+     * delayed, never skipped.
+     *
+     * Same (nzbstatus, id) index range as the main pending scan, with the
+     * class test applied on the row: ~20 ms for 6.3k pending rows on live.
+     *
+     * @param  array<int, int|string>  $groups
+     * @param  array<int, string>  $leftGuids
+     * @return list<int>
+     */
+    private function realPendingIds(array $groups, array $leftGuids, string $order, int $scanCap): array
+    {
+        $query = $this->pendingIdQuery();
+        $this->applyGroupFilter($query, $groups);
+        $this->applyLeftGuidFilter($query, $leftGuids);
+
+        return $query
+            ->where(static function ($query): void {
+                $query->where('totalpart', '>', 1)
+                    ->orWhere('size', '>=', self::TINY_RELEASE_MAX_BYTES);
+            })
+            ->orderBy('id', $order)
+            ->limit($scanCap)
+            ->pluck('id')
+            ->map(static fn ($id): int => (int) $id)
+            ->values()
+            ->all();
+    }
+
+    /**
+     * Real releases first, then the rest of the usual pending window, each
+     * in the order it was selected in and with no ID twice.
+     *
+     * @param  list<int>  $realIds
+     * @param  list<int>  $pendingIds
+     * @return list<int>
+     */
+    private function realFirst(array $realIds, array $pendingIds): array
+    {
+        if ($realIds === []) {
+            return $pendingIds;
+        }
+
+        $seen = array_flip($realIds);
+        $rest = array_values(array_filter(
+            $pendingIds,
+            static fn (int $id): bool => ! isset($seen[$id])
+        ));
+
+        return [...$realIds, ...$rest];
+    }
+
+    private function prioritizesRealReleases(): bool
+    {
+        return (bool) config('nntmux.nzb_priority_real_first', true);
     }
 
     /**
