@@ -6,6 +6,9 @@ namespace App\Services\Runners;
 
 use App\Models\Settings;
 use App\Models\UsenetGroup;
+use App\Services\Metrics\DistributedWorkerTelemetry;
+use App\Services\ReleaseProcessingService;
+use App\Services\Releases\ReleasePump;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Concurrency;
 use Illuminate\Support\Facades\DB;
@@ -83,6 +86,12 @@ class ReleasesRunner extends BaseRunner
             return;
         }
 
+        if (self::releasesRunnerMode() === 'inprocess') {
+            $this->runReleasePassesInProcess($uGroups);
+
+            return;
+        }
+
         // Streaming mode
         if ((bool) config('nntmux.stream_fork_output', false) === true) {
             $commands = [];
@@ -117,6 +126,96 @@ class ReleasesRunner extends BaseRunner
                 Log::error('Release processing batch failed: '.$e->getMessage());
                 cli()->error('Batch '.($batchIndex + 1).' failed: '.$e->getMessage());
             }
+        }
+    }
+
+    public static function releasesRunnerMode(): string
+    {
+        return config('nntmux.releases_runner_mode') === 'spawn' ? 'spawn' : 'inprocess';
+    }
+
+    /**
+     * Run each group's bounded release pump in this already-booted process,
+     * one group after another, instead of paying a Laravel bootstrap per
+     * group in a `releases:process` child. The lane is supply-bound, so the
+     * longer serial pass costs no throughput.
+     *
+     * Every group gets a fresh pump and ReleaseProcessingService (settings
+     * are re-read, no per-instance cursor or deadline state carries over),
+     * one group's failure is logged and the pass moves on, and a transaction
+     * a failed stage left open is rolled back so the next group does not run
+     * inside it -- a child process used to get all of that from exiting.
+     *
+     * @param  array<int, array{id: int|string, name: string}>  $groups
+     */
+    protected function runReleasePassesInProcess(array $groups): void
+    {
+        $total = \count($groups);
+        $deadlineSeconds = (int) config('nntmux.distributed_release_pump_deadline_seconds', 25);
+        $batchSize = (int) config('nntmux.distributed_release_pump_batch_size', 200);
+        $echo = (bool) config('nntmux.echocli');
+
+        $this->headerStart('releases (in-process)', $total, 1);
+
+        foreach (array_values($groups) as $index => $group) {
+            $groupId = (string) $group['id'];
+            $pump = null;
+            try {
+                $pump = $this->makeReleasePump();
+                $result = $pump->run($groupId, $deadlineSeconds, $batchSize);
+                if ($result['created'] > 0) {
+                    $this->releaseTelemetry()->recordItem('releases', 'release', 'created', $result['created']);
+                }
+                // Same line the releases:process child prints; operators and
+                // the audits count passes and created releases from it.
+                echo sprintf(
+                    'Release pass: created=%d budget_exhausted=%s',
+                    $result['created'],
+                    $result['budget_exhausted'] ? 'yes' : 'no',
+                ).PHP_EOL;
+            } catch (\Throwable $e) {
+                Log::error(sprintf('In-process release pass for group %s failed: %s', $groupId, $e->getMessage()), [
+                    'exception' => $e,
+                ]);
+                echo sprintf('Release pass for group %s failed: %s', $groupId, $e->getMessage()).PHP_EOL;
+            } finally {
+                $this->rollBackLeakedTransaction($groupId);
+                unset($pump);
+                gc_collect_cycles();
+            }
+
+            if ($echo) {
+                cli()->primary('Finished task #'.($total - $index).' for releases');
+            }
+        }
+    }
+
+    protected function makeReleasePump(): ReleasePump
+    {
+        return new ReleasePump(new ReleaseProcessingService);
+    }
+
+    protected function releaseTelemetry(): DistributedWorkerTelemetry
+    {
+        return app(DistributedWorkerTelemetry::class);
+    }
+
+    private function rollBackLeakedTransaction(string $groupId): void
+    {
+        $connection = DB::connection();
+        $level = $connection->transactionLevel();
+        if ($level === 0) {
+            return;
+        }
+
+        Log::warning(sprintf('Release pass for group %s left %d open transaction level(s); rolling back', $groupId, $level));
+        try {
+            $connection->rollBack(0);
+        } catch (\Throwable $e) {
+            // A dead connection cannot roll back; dropping it discards the
+            // server-side transaction and the next query reconnects.
+            Log::warning('Release pass rollback failed, disconnecting: '.$e->getMessage());
+            $connection->disconnect();
         }
     }
 
