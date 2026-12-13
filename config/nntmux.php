@@ -260,6 +260,12 @@ return [
         // cached in state_store. false restores the exact count every cycle.
         'eligible_early_exit' => filter_var(env('NNTMUX_ORCHESTRATOR_ELIGIBLE_EARLY_EXIT', true), FILTER_VALIDATE_BOOL),
         'eligible_count_ttl_seconds' => max(1, (int) env('NNTMUX_ORCHESTRATOR_ELIGIBLE_COUNT_TTL_SECONDS', 120)),
+        // Cache first (it10): a cached positive count is answered without the
+        // existence probe while a positive probe younger than this backs it
+        // (capped at the count TTL). A cached 0 is still re-probed every
+        // cycle, and an underfilled nzb lane pass drops the marker so a
+        // drained frontier is seen on the next cycle. 0 = probe every cycle.
+        'eligible_positive_ttl_seconds' => max(0, (int) env('NNTMUX_ORCHESTRATOR_ELIGIBLE_POSITIVE_TTL_SECONDS', 60)),
         'auto_backfill' => filter_var(env('NNTMUX_ORCHESTRATOR_AUTO_BACKFILL', false), FILTER_VALIDATE_BOOL),
         'require_backfill_permit' => in_array(
             strtolower((string) env('NNTMUX_ORCHESTRATOR_REQUIRE_BACKFILL_PERMIT', 'false')),

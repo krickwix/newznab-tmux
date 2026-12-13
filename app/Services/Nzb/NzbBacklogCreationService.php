@@ -23,6 +23,8 @@ final class NzbBacklogCreationService
 
     private const string ELIGIBLE_COUNT_CACHE_KEY = 'nntmux:orchestrator:eligible-nzbs:';
 
+    private const string ELIGIBLE_POSITIVE_CACHE_KEY = 'nntmux:orchestrator:eligible-nzbs-positive:';
+
     /**
      * A single-part release smaller than this is "tiny" for the real-first
      * NZB order; anything with more than one part, or at least this big, is
@@ -154,6 +156,13 @@ final class NzbBacklogCreationService
             }
         }
 
+        // An underfilled pass means this lane found the frontier (or its
+        // partition of it) drained: make the orchestrator re-probe next cycle
+        // rather than trust a cached positive that may now be stale.
+        if ($result['selected'] < $limit) {
+            $this->forgetEligiblePositive($configuredScanCap);
+        }
+
         if ($quarantineTerminalStale && $result['selected'] === 0 && $this->hasFreshActiveOrchestratorLease()) {
             $result['quarantined_ids'] = $this->quarantineTerminalStale(
                 $pendingIdValues,
@@ -219,30 +228,58 @@ final class NzbBacklogCreationService
     }
 
     /**
-     * The orchestrator snapshot's eligible-NZB figure: 0 exactly when
-     * hasEligibleCandidate() is false, otherwise the exact count cached for
-     * eligible_count_ttl_seconds (refreshed early when the cache says 0).
+     * The orchestrator snapshot's eligible-NZB figure: the exact count cached
+     * for eligible_count_ttl_seconds, with its "> 0" side trusted from the
+     * cache and its "=== 0" side re-probed every call.
      *
-     * Every decision reads only "> 0" / "=== 0", so the boolean keeps them
-     * exact every cycle; only the logged and exported number may lag by one
-     * TTL. eligible_early_exit = false restores the exact count every call.
+     * Cache first (it10): a cached positive count is returned with no query
+     * while a positive probe younger than eligible_positive_ttl_seconds backs
+     * it. A cached 0, a missing count, or an expired positive marker runs the
+     * hasEligibleCandidate() probe as before, so new candidates are still
+     * seen on the next cycle. Before this, the probe ran on every cycle (3-7
+     * chunk queries, ~5% of MariaDB time on 2026-12-13) only to confirm a
+     * count of ~5.7k that had been stable for 30 minutes.
+     *
+     * Staleness: a cached positive can outlive the candidates behind it once
+     * the nzb lane drains them. Every consumer reads only "> 0" / "=== 0",
+     * and the one that matters is the current-forward gate, which waits for
+     * eligibleNzbs === 0. Two bounds keep that wait short: the positive
+     * marker expires after eligible_positive_ttl_seconds (60 s, ~3 cycles,
+     * capped at the count TTL), and create() drops the marker whenever a
+     * lane pass selects fewer releases than its limit, which is how the lane
+     * observes a drained frontier, so the next cycle re-probes. Dropping it
+     * is always safe: it only costs one probe.
+     *
+     * eligible_positive_ttl_seconds = 0 restores the probe on every call
+     * (#122); eligible_early_exit = false restores the exact count every
+     * call.
      */
     public function eligibleCandidateSignal(int $scanCap = self::MAX_CANDIDATE_SCAN): int
     {
+        // Clamped here as create() clamps its cap, so both sides name the
+        // same cache keys whatever NNTMUX_DISTRIBUTED_NZB_SCAN_CAP says.
+        $scanCap = max(1, min(self::MAX_CANDIDATE_SCAN, $scanCap));
         if (! (bool) config('nntmux.orchestrator.eligible_early_exit', true)) {
             return $this->eligibleCandidateCount($scanCap);
         }
 
+        $cached = $this->cacheGet(self::ELIGIBLE_COUNT_CACHE_KEY.$scanCap);
+        $positiveTtl = $this->positiveTtl();
+        if ($positiveTtl > 0
+            && is_int($cached) && $cached > 0
+            && $this->cacheGet(self::ELIGIBLE_POSITIVE_CACHE_KEY.$scanCap) === 1) {
+            return $cached;
+        }
+
         if (! $this->hasEligibleCandidate($scanCap)) {
             $this->cacheEligibleCount($scanCap, 0);
+            $this->forgetEligiblePositive($scanCap);
 
             return 0;
         }
 
-        try {
-            $cached = Cache::store($this->signalStore())->get(self::ELIGIBLE_COUNT_CACHE_KEY.$scanCap);
-        } catch (Throwable) {
-            $cached = null;
+        if ($positiveTtl > 0) {
+            $this->cachePut(self::ELIGIBLE_POSITIVE_CACHE_KEY.$scanCap, 1, $positiveTtl);
         }
         if (is_int($cached) && $cached > 0) {
             return $cached;
@@ -256,13 +293,49 @@ final class NzbBacklogCreationService
         return max(1, $count);
     }
 
+    /**
+     * Drop the trusted-positive marker so the next eligibleCandidateSignal()
+     * call re-probes instead of answering from the cached count.
+     */
+    public function forgetEligiblePositive(int $scanCap = self::MAX_CANDIDATE_SCAN): void
+    {
+        $scanCap = max(1, min(self::MAX_CANDIDATE_SCAN, $scanCap));
+        try {
+            Cache::store($this->signalStore())->forget(self::ELIGIBLE_POSITIVE_CACHE_KEY.$scanCap);
+        } catch (Throwable) {
+            // No cache: there is no marker to trust either.
+        }
+    }
+
+    private function positiveTtl(): int
+    {
+        $countTtl = max(1, (int) config('nntmux.orchestrator.eligible_count_ttl_seconds', 120));
+
+        return min($countTtl, max(0, (int) config('nntmux.orchestrator.eligible_positive_ttl_seconds', 60)));
+    }
+
     private function cacheEligibleCount(int $scanCap, int $count): void
     {
         $ttl = max(1, (int) config('nntmux.orchestrator.eligible_count_ttl_seconds', 120));
+        // No cache: the next call recounts, as before this cache existed.
+        $this->cachePut(self::ELIGIBLE_COUNT_CACHE_KEY.$scanCap, $count, $ttl);
+    }
+
+    private function cacheGet(string $key): mixed
+    {
         try {
-            Cache::store($this->signalStore())->put(self::ELIGIBLE_COUNT_CACHE_KEY.$scanCap, $count, $ttl);
+            return Cache::store($this->signalStore())->get($key);
         } catch (Throwable) {
-            // No cache: the next call recounts, as before this cache existed.
+            return null;
+        }
+    }
+
+    private function cachePut(string $key, int $value, int $ttl): void
+    {
+        try {
+            Cache::store($this->signalStore())->put($key, $value, $ttl);
+        } catch (Throwable) {
+            // A missing entry only costs a probe or a recount next call.
         }
     }
 

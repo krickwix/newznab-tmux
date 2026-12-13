@@ -857,9 +857,11 @@ final class NzbCreateBacklogCommandTest extends TestCase
 
     public function test_eligible_signal_caches_the_exact_count_for_the_ttl_and_follows_the_boolean(): void
     {
+        // Positive marker off: the #122 behaviour, a probe on every call.
         config([
             'nntmux.orchestrator.eligible_early_exit' => true,
             'nntmux.orchestrator.eligible_count_ttl_seconds' => 120,
+            'nntmux.orchestrator.eligible_positive_ttl_seconds' => 0,
             'nntmux.orchestrator.state_store' => 'array',
         ]);
         $this->seedRelease(1, groupId: 1, leftGuid: 'a');
@@ -884,6 +886,132 @@ final class NzbCreateBacklogCommandTest extends TestCase
         // Eligible again within the TTL: the cached 0 does not hide it.
         $this->seedRelease(4, groupId: 1, leftGuid: 'a');
         $this->assertSame(1, $service->eligibleCandidateSignal());
+    }
+
+    public function test_eligible_signal_answers_a_backed_cached_positive_without_any_query(): void
+    {
+        $this->configureCacheFirstSignal();
+        $this->seedRelease(1, groupId: 1, leftGuid: 'a');
+        $this->seedRelease(2, groupId: 1, leftGuid: 'a');
+        $service = new NzbBacklogCreationService(Mockery::mock(NzbService::class));
+
+        $this->assertSame(2, $service->eligibleCandidateSignal());
+
+        $this->travel(59)->seconds();
+        [$signal, $queries] = $this->releaseQueries(static fn (): int => $service->eligibleCandidateSignal());
+
+        $this->assertSame(2, $signal);
+        $this->assertSame([], $queries);
+    }
+
+    public function test_eligible_signal_reprobes_once_the_positive_marker_expires(): void
+    {
+        $this->configureCacheFirstSignal();
+        $this->seedRelease(1, groupId: 1, leftGuid: 'a');
+        $service = new NzbBacklogCreationService(Mockery::mock(NzbService::class));
+        $this->assertSame(1, $service->eligibleCandidateSignal());
+
+        // Drained while the count is still cached: trusted for the marker's
+        // 60 s, then the probe sees it.
+        DB::table('releases')->update(['nzbstatus' => NzbService::NZB_ADDED]);
+        $this->travel(30)->seconds();
+        $this->assertSame(1, $service->eligibleCandidateSignal());
+        $this->travel(31)->seconds();
+        [$signal, $queries] = $this->releaseQueries(static fn (): int => $service->eligibleCandidateSignal());
+
+        $this->assertSame(0, $signal);
+        $this->assertNotSame([], $queries);
+        $this->assertSame(0, Cache::store('array')->get('nntmux:orchestrator:eligible-nzbs:10000'));
+    }
+
+    public function test_eligible_signal_reprobes_a_cached_zero_every_call(): void
+    {
+        $this->configureCacheFirstSignal();
+        $service = new NzbBacklogCreationService(Mockery::mock(NzbService::class));
+        $this->assertSame(0, $service->eligibleCandidateSignal());
+
+        $this->seedRelease(1, groupId: 1, leftGuid: 'a');
+
+        $this->assertSame(1, $service->eligibleCandidateSignal());
+    }
+
+    public function test_eligible_signal_probe_on_a_cached_positive_keeps_the_count_and_skips_the_recount(): void
+    {
+        $this->configureCacheFirstSignal();
+        $this->seedRelease(1, groupId: 1, leftGuid: 'a');
+        $this->seedRelease(2, groupId: 1, leftGuid: 'a');
+        $service = new NzbBacklogCreationService(Mockery::mock(NzbService::class));
+        $this->assertSame(2, $service->eligibleCandidateSignal());
+
+        $this->seedRelease(3, groupId: 1, leftGuid: 'a');
+        $this->travel(61)->seconds();
+        [$signal, $queries] = $this->releaseQueries(static fn (): int => $service->eligibleCandidateSignal());
+
+        // Marker expired, count still cached: one probe, no recount.
+        $this->assertSame(2, $signal);
+        $this->assertCount(3, $queries);
+        // The probe re-armed the marker.
+        [, $again] = $this->releaseQueries(static fn (): int => $service->eligibleCandidateSignal());
+        $this->assertSame([], $again);
+    }
+
+    public function test_an_underfilled_lane_pass_drops_the_positive_marker_so_the_next_signal_reprobes(): void
+    {
+        $this->configureCacheFirstSignal();
+        $this->seedRelease(1, groupId: 1, leftGuid: 'a');
+        $nzb = $this->bindNzbWriter(static fn (Release $release): bool => true);
+        $service = new NzbBacklogCreationService($nzb);
+        $this->assertSame(1, $service->eligibleCandidateSignal());
+
+        $result = $service->create(limit: 5);
+        DB::table('releases')->update(['nzbstatus' => NzbService::NZB_ADDED]);
+
+        $this->assertSame(1, $result['selected']);
+        $this->assertNull(Cache::store('array')->get('nntmux:orchestrator:eligible-nzbs-positive:10000'));
+        $this->assertSame(0, $service->eligibleCandidateSignal());
+    }
+
+    public function test_a_full_lane_pass_keeps_the_positive_marker(): void
+    {
+        $this->configureCacheFirstSignal();
+        $this->seedRelease(1, groupId: 1, leftGuid: 'a');
+        $this->seedRelease(2, groupId: 1, leftGuid: 'a');
+        $nzb = $this->bindNzbWriter(static fn (Release $release): bool => true);
+        $service = new NzbBacklogCreationService($nzb);
+        $this->assertSame(2, $service->eligibleCandidateSignal());
+
+        $result = $service->create(limit: 1);
+
+        $this->assertSame(1, $result['selected']);
+        $this->assertSame(1, Cache::store('array')->get('nntmux:orchestrator:eligible-nzbs-positive:10000'));
+    }
+
+    public function test_the_positive_ttl_is_capped_at_the_count_ttl(): void
+    {
+        $this->configureCacheFirstSignal();
+        config([
+            'nntmux.orchestrator.eligible_count_ttl_seconds' => 20,
+            'nntmux.orchestrator.eligible_positive_ttl_seconds' => 600,
+        ]);
+        $this->seedRelease(1, groupId: 1, leftGuid: 'a');
+        $service = new NzbBacklogCreationService(Mockery::mock(NzbService::class));
+        $this->assertSame(1, $service->eligibleCandidateSignal());
+
+        DB::table('releases')->update(['nzbstatus' => NzbService::NZB_ADDED]);
+        $this->travel(21)->seconds();
+
+        $this->assertSame(0, $service->eligibleCandidateSignal());
+    }
+
+    private function configureCacheFirstSignal(): void
+    {
+        Cache::store('array')->flush();
+        config([
+            'nntmux.orchestrator.eligible_early_exit' => true,
+            'nntmux.orchestrator.eligible_count_ttl_seconds' => 120,
+            'nntmux.orchestrator.eligible_positive_ttl_seconds' => 60,
+            'nntmux.orchestrator.state_store' => 'array',
+        ]);
     }
 
     /**
