@@ -119,6 +119,27 @@ final class SplitPostingIdentityRepairService
      */
     private const string FILE_COUNTER_PATTERN = '/\d+\s*\/\s*\d+/';
 
+    /** Collections per keyset page; see candidateCohortsKeyset(). */
+    public const int KEYSET_PAGE_SIZE = 1000;
+
+    private readonly bool $keysetPaging;
+
+    private readonly int $keysetPageSize;
+
+    /**
+     * @param  bool|null  $keysetPaging  null reads nntmux.split_sweep_keyset
+     *                                   (NNTMUX_SPLIT_SWEEP_KEYSET, default true)
+     */
+    public function __construct(?bool $keysetPaging = null, int $keysetPageSize = self::KEYSET_PAGE_SIZE)
+    {
+        if ($keysetPageSize < 1) {
+            throw new InvalidArgumentException('Keyset page size must be at least 1.');
+        }
+
+        $this->keysetPaging = $keysetPaging ?? (bool) config('nntmux.split_sweep_keyset', true);
+        $this->keysetPageSize = $keysetPageSize;
+    }
+
     /**
      * @param  string|null  $posting  Repair only the posting with this exact
      *                                filename stem. A staged production drain
@@ -254,6 +275,23 @@ final class SplitPostingIdentityRepairService
      */
     private function candidateCohorts(int $groupId, int $limit, ?string $before, ?string $posting): array
     {
+        return $this->keysetPaging
+            ? $this->candidateCohortsKeyset($groupId, $limit, $before, $posting)
+            : $this->candidateCohortsByBinary($groupId, $limit, $before, $posting);
+    }
+
+    /**
+     * The original scan, kept behind NNTMUX_SPLIT_SWEEP_KEYSET=false: lazyById
+     * over the binaries x collections join. Every 1000-row page re-reads and
+     * re-sorts the group's whole candidate set (filesort), O(N^2 / 1000).
+     *
+     * Cohorts are admitted in binary-id order, which is the order the keyset
+     * scan reproduces.
+     *
+     * @return array{0: list<array<string, mixed>>, 1: int, 2: bool}
+     */
+    private function candidateCohortsByBinary(int $groupId, int $limit, ?string $before, ?string $posting): array
+    {
         $query = DB::table('binaries as b')
             ->join('collections as c', 'c.id', '=', 'b.collections_id')
             ->where('c.groups_id', $groupId)
@@ -288,22 +326,11 @@ final class SplitPostingIdentityRepairService
 
             $scannedCollections[(int) $row->collection_id] = true;
 
-            $file = $this->fileNameOf((string) $row->binary_name);
-            if ($file === null) {
+            $identity = $this->cohortIdentity($row, $posting);
+            if ($identity === null) {
                 continue;
             }
-
-            $stem = $this->postingStem($file);
-            if ($stem === null) {
-                continue;
-            }
-
-            if ($posting !== null && $stem !== $posting) {
-                continue;
-            }
-
-            $fromName = (string) ($row->fromname ?? '');
-            $key = $fromName."\0".$stem;
+            [$key, $file, $stem, $fromName] = $identity;
 
             if (! isset($cohorts[$key])) {
                 if (\count($cohorts) >= $limit) {
@@ -314,43 +341,262 @@ final class SplitPostingIdentityRepairService
                     continue;
                 }
 
-                $cohorts[$key] = [
-                    'posting' => $stem,
-                    'fromname' => $fromName,
-                    'collections' => [],
-                    'binaries' => [],
-                    'declared_parts' => [],
-                    'declared_file_counts' => [],
-                    'oldest_dateadded' => null,
-                    'oldest_date' => null,
-                ];
+                $cohorts[$key] = $this->newCohort($stem, $fromName);
             }
 
-            // A member whose subject carries a real file counter makes the whole
-            // cohort untouchable: its totalfiles is trustworthy, so the shortfall
-            // is missing articles rather than a mis-key. Recorded rather than
-            // skipped here, so planCohort() can REPORT the refusal instead of the
-            // cohort silently shrinking and the dry-run disagreeing with reality.
-            if (preg_match(self::FILE_COUNTER_PATTERN, (string) $row->subject) === 1) {
-                $cohorts[$key]['declared_file_counts'][(int) $row->collection_id] = (int) $row->totalfiles;
-            }
-
-            $cohorts[$key]['collections'][(int) $row->collection_id] = true;
-            $cohorts[$key]['binaries'][$file][] = (int) $row->binary_id;
-            $cohorts[$key]['declared_parts'][$file] = max(
-                $cohorts[$key]['declared_parts'][$file] ?? 0,
-                (int) $row->totalparts
-            );
-            $cohorts[$key]['oldest_dateadded'] = $this->earliest(
-                $cohorts[$key]['oldest_dateadded'],
-                $row->dateadded === null ? null : (string) $row->dateadded
-            );
-            $cohorts[$key]['oldest_date'] = $this->earliest(
-                $cohorts[$key]['oldest_date'],
-                $row->date === null ? null : (string) $row->date
-            );
+            $this->accumulate($cohorts[$key], $row, $file);
         }
 
+        return [$this->resolveCohorts($cohorts), \count($scannedCollections), $truncated];
+    }
+
+    /**
+     * The same candidate set, cohort grouping and admission as
+     * candidateCohortsByBinary(), paged by collection id instead.
+     *
+     * Each page is `groups_id = ? AND filecheck = 0 AND id > ? ORDER BY id
+     * LIMIT n`, an index range on ix_collections_release_stage1 (groups_id,
+     * filecheck, id) with no sort; its binaries are then fetched by
+     * collections_id. One pass over the group instead of one sort of the whole
+     * group per 1000 binaries.
+     *
+     * Row order is now collection order, so admission is rebuilt rather than
+     * inherited. The by-binary scan admits the first $limit cohorts it meets in
+     * binary-id order, which is the $limit cohorts with the smallest MIN(binary
+     * id). That set is kept here in O($limit) memory: a cohort's minimum only
+     * falls, the admission ceiling only falls, so a cohort that is rejected or
+     * evicted and later re-admitted is re-admitted with its true minimum. Its
+     * rows seen before that point are lost, though, so any eviction triggers a
+     * second pass that collects only the admitted cohorts. Without truncation
+     * (every group but the busiest) there is one pass.
+     *
+     * @return array{0: list<array<string, mixed>>, 1: int, 2: bool}
+     */
+    private function candidateCohortsKeyset(int $groupId, int $limit, ?string $before, ?string $posting): array
+    {
+        /** @var array<string, int> $admitted cohort key => smallest binary id seen */
+        $admitted = [];
+        $cohorts = [];
+        $truncated = false;
+        $evicted = false;
+        $ceilingKey = null;
+
+        $rows = $this->keysetRows($groupId, $before);
+        foreach ($rows as $row) {
+            $identity = $this->cohortIdentity($row, $posting);
+            if ($identity === null) {
+                continue;
+            }
+            [$key, $file, $stem, $fromName] = $identity;
+            $binaryId = (int) $row->binary_id;
+
+            if (isset($admitted[$key])) {
+                if ($binaryId < $admitted[$key]) {
+                    $admitted[$key] = $binaryId;
+                    if ($key === $ceilingKey) {
+                        $ceilingKey = null;
+                    }
+                }
+                $this->accumulate($cohorts[$key], $row, $file);
+
+                continue;
+            }
+
+            if (\count($admitted) >= $limit) {
+                $truncated = true;
+                $ceilingKey ??= (string) array_search(max($admitted), $admitted, true);
+                if ($binaryId >= $admitted[$ceilingKey]) {
+                    continue;
+                }
+
+                unset($admitted[$ceilingKey], $cohorts[$ceilingKey]);
+                $evicted = true;
+            }
+
+            $admitted[$key] = $binaryId;
+            $ceilingKey = null;
+            $cohorts[$key] = $this->newCohort($stem, $fromName);
+            $this->accumulate($cohorts[$key], $row, $file);
+        }
+        $scanned = $rows->getReturn();
+
+        if ($evicted) {
+            $cohorts = [];
+            foreach ($this->keysetRows($groupId, $before) as $row) {
+                $identity = $this->cohortIdentity($row, $posting);
+                if ($identity === null || ! isset($admitted[$identity[0]])) {
+                    continue;
+                }
+                [$key, $file, $stem, $fromName] = $identity;
+                $cohorts[$key] ??= $this->newCohort($stem, $fromName);
+                $this->accumulate($cohorts[$key], $row, $file);
+            }
+        }
+
+        // Reproduce the by-binary scan's ordering: cohorts in admission order,
+        // files in first-seen order, binary ids ascending within a file.
+        uksort($cohorts, static fn (string $a, string $b): int => $admitted[$a] <=> $admitted[$b]);
+        foreach ($cohorts as &$cohort) {
+            foreach ($cohort['binaries'] as &$binaryIds) {
+                sort($binaryIds);
+            }
+            unset($binaryIds);
+            uasort($cohort['binaries'], static fn (array $a, array $b): int => $a[0] <=> $b[0]);
+        }
+        unset($cohort);
+
+        return [$this->resolveCohorts($cohorts), $scanned, $truncated];
+    }
+
+    /**
+     * Candidate rows, one per binary, paged by collection id. Memory holds one
+     * page of collections and their binaries.
+     *
+     * @return \Generator<int, object, mixed, int> returns the number of
+     *                                             collections scanned
+     */
+    private function keysetRows(int $groupId, ?string $before): \Generator
+    {
+        $scanned = 0;
+        $lastId = 0;
+
+        do {
+            $query = DB::table('collections as c')
+                ->where('c.groups_id', $groupId)
+                ->where('c.filecheck', 0)
+                ->where('c.id', '>', $lastId)
+                ->where('c.subject', 'not like', self::BRACE_TOKEN_PREFILTER);
+            if ($before !== null) {
+                $query->where('c.dateadded', '<', $before);
+            }
+
+            $page = $query->orderBy('c.id')
+                ->limit($this->keysetPageSize)
+                ->get(['c.id', 'c.subject', 'c.totalfiles', 'c.fromname', 'c.date', 'c.dateadded']);
+            if ($page->isEmpty()) {
+                break;
+            }
+            $lastId = (int) $page->last()->id;
+
+            $collections = [];
+            foreach ($page as $collection) {
+                if (preg_match(self::HASH_STYLE_PATTERN, (string) $collection->subject) !== 1) {
+                    $collections[(int) $collection->id] = $collection;
+                }
+            }
+            if ($collections === []) {
+                continue;
+            }
+
+            $binaries = DB::table('binaries')
+                ->whereIn('collections_id', array_keys($collections))
+                ->get(['id', 'name', 'totalparts', 'collections_id']);
+
+            $withBinaries = [];
+            foreach ($binaries as $binary) {
+                $collection = $collections[(int) $binary->collections_id];
+                $withBinaries[(int) $collection->id] = true;
+
+                yield (object) [
+                    'binary_id' => $binary->id,
+                    'binary_name' => $binary->name,
+                    'totalparts' => $binary->totalparts,
+                    'collection_id' => $collection->id,
+                    'subject' => $collection->subject,
+                    'totalfiles' => $collection->totalfiles,
+                    'fromname' => $collection->fromname,
+                    'date' => $collection->date,
+                    'dateadded' => $collection->dateadded,
+                ];
+            }
+            // Counted like the join counts them: a collection with no binary
+            // never appears in it.
+            $scanned += \count($withBinaries);
+        } while ($page->count() === $this->keysetPageSize);
+
+        return $scanned;
+    }
+
+    /**
+     * The cohort a candidate row belongs to, or null when the row cannot join
+     * one (no filename, no posting stem, or not the requested posting).
+     *
+     * @return array{0: string, 1: string, 2: string, 3: string}|null [key, file, stem, fromname]
+     */
+    private function cohortIdentity(object $row, ?string $posting): ?array
+    {
+        $file = $this->fileNameOf((string) $row->binary_name);
+        if ($file === null) {
+            return null;
+        }
+
+        $stem = $this->postingStem($file);
+        if ($stem === null) {
+            return null;
+        }
+
+        if ($posting !== null && $stem !== $posting) {
+            return null;
+        }
+
+        $fromName = (string) ($row->fromname ?? '');
+
+        return [$fromName."\0".$stem, $file, $stem, $fromName];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function newCohort(string $stem, string $fromName): array
+    {
+        return [
+            'posting' => $stem,
+            'fromname' => $fromName,
+            'collections' => [],
+            'binaries' => [],
+            'declared_parts' => [],
+            'declared_file_counts' => [],
+            'oldest_dateadded' => null,
+            'oldest_date' => null,
+        ];
+    }
+
+    /**
+     * @param  array<string, mixed>  $cohort
+     */
+    private function accumulate(array &$cohort, object $row, string $file): void
+    {
+        // A member whose subject carries a real file counter makes the whole
+        // cohort untouchable: its totalfiles is trustworthy, so the shortfall
+        // is missing articles rather than a mis-key. Recorded rather than
+        // skipped here, so planCohort() can REPORT the refusal instead of the
+        // cohort silently shrinking and the dry-run disagreeing with reality.
+        if (preg_match(self::FILE_COUNTER_PATTERN, (string) $row->subject) === 1) {
+            $cohort['declared_file_counts'][(int) $row->collection_id] = (int) $row->totalfiles;
+        }
+
+        $cohort['collections'][(int) $row->collection_id] = true;
+        $cohort['binaries'][$file][] = (int) $row->binary_id;
+        $cohort['declared_parts'][$file] = max(
+            $cohort['declared_parts'][$file] ?? 0,
+            (int) $row->totalparts
+        );
+        $cohort['oldest_dateadded'] = $this->earliest(
+            $cohort['oldest_dateadded'],
+            $row->dateadded === null ? null : (string) $row->dateadded
+        );
+        $cohort['oldest_date'] = $this->earliest(
+            $cohort['oldest_date'],
+            $row->date === null ? null : (string) $row->date
+        );
+    }
+
+    /**
+     * @param  array<string, array<string, mixed>>  $cohorts
+     * @return list<array<string, mixed>>
+     */
+    private function resolveCohorts(array $cohorts): array
+    {
         $resolved = [];
         foreach ($cohorts as $cohort) {
             $collectionIds = array_map('intval', array_keys($cohort['collections']));
@@ -359,7 +605,7 @@ final class SplitPostingIdentityRepairService
             $resolved[] = $cohort;
         }
 
-        return [$resolved, \count($scannedCollections), $truncated];
+        return $resolved;
     }
 
     /**

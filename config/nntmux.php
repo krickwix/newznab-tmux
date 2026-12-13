@@ -31,6 +31,11 @@ return [
     // N (thread count) `postprocess:guid` children, each walking its buckets
     // serially; false spawns one child per bucket (the pre-batching path).
     'postprocess_batched_guids' => filter_var(env('NNTMUX_POSTPROCESS_BATCHED_GUIDS', true), FILTER_VALIDATE_BOOL, ['flags' => FILTER_NULL_ON_FAILURE]) ?? true,
+    // Split posting-identity sweep: page the candidate scan by collection id
+    // (an index range, no sort) and fetch each page's binaries by
+    // collections_id. false restores the lazyById-over-the-join scan, which
+    // re-sorts the group's whole candidate set for every 1000-row page.
+    'split_sweep_keyset' => filter_var(env('NNTMUX_SPLIT_SWEEP_KEYSET', true), FILTER_VALIDATE_BOOL, ['flags' => FILTER_NULL_ON_FAILURE]) ?? true,
     'build_version' => env('NNTMUX_BUILD_VERSION', 'unknown'),
     'distributed_nzb_limit' => (int) env('NNTMUX_DISTRIBUTED_NZB_LIMIT', 1),
     // Hard ceiling on the releases one dedicated NZB worker cycle may attempt,
