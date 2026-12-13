@@ -276,18 +276,19 @@ class BinariesStorageInternalsTest extends TestCase
                 (object) ['binaries_id' => 7, 'parts' => 3, 'bytes' => 300],
                 (object) ['binaries_id' => 9, 'parts' => 1, 'bytes' => 50],
             ]);
-        // Non-locking read of the current counters: only rows below the
-        // fresh count are locked and updated.
+        // Non-locking read of the current counters (before the parts read, so
+        // an overflowed binary is dropped first): only rows below the fresh
+        // count are locked and updated.
         DB::shouldReceive('select')
             ->once()
             ->with(
-                Mockery::on(static fn (string $sql): bool => str_starts_with($sql, 'SELECT id, currentparts, partsize FROM binaries')
+                Mockery::on(static fn (string $sql): bool => str_starts_with($sql, 'SELECT id, currentparts, partsize, totalparts FROM binaries')
                     && ! str_contains($sql, 'FOR UPDATE')),
                 [7, 9],
             )
             ->andReturn([
-                (object) ['id' => 7, 'currentparts' => 2, 'partsize' => 200],
-                (object) ['id' => 9, 'currentparts' => 0, 'partsize' => 0],
+                (object) ['id' => 7, 'currentparts' => 2, 'partsize' => 200, 'totalparts' => 10],
+                (object) ['id' => 9, 'currentparts' => 0, 'partsize' => 0, 'totalparts' => 10],
             ]);
         DB::shouldReceive('beginTransaction')->once();
         DB::shouldReceive('select')

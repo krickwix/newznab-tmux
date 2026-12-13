@@ -9,6 +9,15 @@ if ($redisClient === 'predis' && ! class_exists('Predis\\Client')) {
     $redisClient = 'phpredis';
 }
 
+// Client-side (emulated) prepares turn each statement into one COM_QUERY round trip
+// instead of Prepare + Execute + Close. Default off; enabled per Deployment as a canary.
+// Kept outside array_filter(), which would drop false values. STRINGIFY_FETCHES stays false
+// so PHP 8.1+ mysqlnd returns native int/float under emulation too.
+$mysqlPrepareOptions = [
+    PDO::ATTR_EMULATE_PREPARES => filter_var(env('NNTMUX_DB_EMULATE_PREPARES', false), FILTER_VALIDATE_BOOL),
+    PDO::ATTR_STRINGIFY_FETCHES => false,
+];
+
 return [
 
     'default' => env('DB_CONNECTION', 'mysql'),
@@ -44,7 +53,7 @@ return [
             'engine' => 'InnoDB ROW_FORMAT=DYNAMIC',
             'options' => extension_loaded('pdo_mysql') ? array_filter([
                 MYSQL::ATTR_SSL_CA => env('MYSQL_ATTR_SSL_CA'),
-            ]) : [],
+            ]) + $mysqlPrepareOptions : [],
         ],
 
         'pgsql' => [
@@ -76,7 +85,7 @@ return [
             'engine' => 'InnoDB ROW_FORMAT=DYNAMIC',
             'options' => extension_loaded('pdo_mysql') ? array_filter([
                 MYSQL::ATTR_SSL_CA => env('MYSQL_ATTR_SSL_CA'),
-            ]) : [],
+            ]) + $mysqlPrepareOptions : [],
         ],
     ],
 

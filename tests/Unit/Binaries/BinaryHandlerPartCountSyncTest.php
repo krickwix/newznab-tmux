@@ -23,7 +23,7 @@ class BinaryHandlerPartCountSyncTest extends TestCase
     /** @var array<string, array<int, int>> parts counts per binary: id => [parts, bytes] */
     private array $parts = [];
 
-    /** @var array<int, array{0:int,1:int}> binaries counters id => [currentparts, partsize] */
+    /** @var array<int, array{0:int,1:int,2?:int}> binaries counters id => [currentparts, partsize, totalparts (default 250)] */
     private array $binaries = [];
 
     /** @var array<int, true> rows a concurrent transaction holds */
@@ -217,7 +217,14 @@ class BinaryHandlerPartCountSyncTest extends TestCase
     public function test_sqlite_path_is_unchanged_and_never_touches_the_queue(): void
     {
         DB::shouldReceive('getDriverName')->andReturn('sqlite');
-        DB::shouldReceive('select')->once()->andReturn([(object) ['binaries_id' => 3, 'parts' => 1, 'bytes' => 9]]);
+        DB::shouldReceive('select')
+            ->once()
+            ->with(\Mockery::on(static fn (string $sql): bool => str_contains($sql, 'FROM binaries')), [3])
+            ->andReturn([(object) ['id' => 3, 'currentparts' => 0, 'partsize' => 0, 'totalparts' => 1]]);
+        DB::shouldReceive('select')
+            ->once()
+            ->with(\Mockery::on(static fn (string $sql): bool => str_contains($sql, 'FROM parts')), [3])
+            ->andReturn([(object) ['binaries_id' => 3, 'parts' => 1, 'bytes' => 9]]);
         DB::shouldReceive('statement')
             ->once()
             ->with('UPDATE binaries SET currentparts = MAX(currentparts, ?), partsize = MAX(partsize, ?) WHERE id = ?', [1, 9, 3])
@@ -267,7 +274,7 @@ class BinaryHandlerPartCountSyncTest extends TestCase
             }
 
             return array_map(
-                fn (int $id): object => (object) ['id' => $id, 'currentparts' => $this->binaries[$id][0], 'partsize' => $this->binaries[$id][1]],
+                fn (int $id): object => (object) ['id' => $id, 'currentparts' => $this->binaries[$id][0], 'partsize' => $this->binaries[$id][1], 'totalparts' => $this->binaries[$id][2] ?? 250],
                 array_values(array_filter($ids, fn (int $id): bool => isset($this->binaries[$id]))),
             );
         });

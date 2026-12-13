@@ -80,7 +80,10 @@ final class BinaryOverflowGuardTest extends TestCase
         $handler = new BinaryHandler;
         $resolved = $handler->getOrCreateBinaries($records, 1);
 
-        self::assertSame([1 => 20], $resolved);
+        // Skipped headers keep their id (the ordinal check must see it); the
+        // skip set is what keeps their parts out.
+        ksort($resolved);
+        self::assertSame([0 => 10, 1 => 20, 2 => 10], $resolved);
         self::assertSame([0 => true, 2 => true], $handler->getOverflowSkippedIndexes());
         self::assertSame([10], $handler->getOverflowedBinaryIds());
 
@@ -100,10 +103,13 @@ final class BinaryOverflowGuardTest extends TestCase
         self::assertSame([], $handler->getOverflowedBinaryIds());
     }
 
-    public function test_a_file_number_match_on_an_overflowed_row_is_not_skipped(): void
+    public function test_a_file_number_match_on_an_overflowed_row_is_skipped_but_keeps_its_id(): void
     {
-        // Same (collection, filenumber), different identity: that is a shared
-        // ordinal for the collision check to see, not a repost to drop.
+        // Same (collection, filenumber), different identity. This was exempt
+        // from the guard, and it is how a flood with a random poster per
+        // article (no hash ever matches) grew a 250-part file to 76,778 parts.
+        // The id stays in the result so the ordinal collision check still
+        // sees which row the header resolved to.
         DB::table('binaries')->insert([
             'id' => 30, 'binaryhash' => 'someone-else', 'name' => 'Other.File',
             'collections_id' => 3, 'totalparts' => 250, 'currentparts' => 64_235, 'filenumber' => 1, 'partsize' => 1,
@@ -113,7 +119,132 @@ final class BinaryOverflowGuardTest extends TestCase
         $resolved = $handler->getOrCreateBinaries([0 => $this->record(3, 1, 'Flood.File', 1, 70_010)], 1);
 
         self::assertSame([0 => 30], $resolved);
+        self::assertSame([0 => true], $handler->getOverflowSkippedIndexes());
+        self::assertSame([30], $handler->getOverflowedBinaryIds());
+        self::assertSame([], $handler->getInBatchOverflowedBinaryIds());
+    }
+
+    public function test_a_file_number_match_under_the_limit_still_resolves(): void
+    {
+        DB::table('binaries')->insert([
+            'id' => 31, 'binaryhash' => 'someone-else', 'name' => 'Other.File',
+            'collections_id' => 3, 'totalparts' => 250, 'currentparts' => 300, 'filenumber' => 1, 'partsize' => 1,
+        ]);
+
+        $handler = new BinaryHandler;
+        $resolved = $handler->getOrCreateBinaries([0 => $this->record(3, 1, 'Flood.File', 1, 70_011)], 1);
+
+        self::assertSame([0 => 31], $resolved);
         self::assertSame([], $handler->getOverflowSkippedIndexes());
+    }
+
+    public function test_storage_skips_a_random_poster_flood_that_folds_by_file_number(): void
+    {
+        $storage = $this->storage();
+        self::assertSame([], $storage->store($this->headers(1, 2), self::GROUP, true));
+        $binaryId = (int) DB::table('binaries')->value('id');
+        DB::table('binaries')->where('id', $binaryId)->update(['currentparts' => 64_235]);
+
+        // Same file, a fresh poster on every article: no binaryhash matches.
+        $flood = $this->headers(3, 6);
+        foreach ($flood as $i => &$header) {
+            $header['From'] = 'rnd'.$i.'@ngPost.com';
+        }
+        unset($header);
+
+        self::assertSame([], $storage->store($flood, self::GROUP, true), 'skipped, not failed');
+        self::assertSame(4, $storage->overflowSkippedHeaders());
+        self::assertSame(0, $storage->inBatchCappedHeaders());
+        self::assertSame(1, DB::table('binaries')->count(), 'every article folded into the one row');
+        self::assertSame(2, DB::table('parts')->count(), 'no part rows for the flood');
+    }
+
+    public function test_one_batch_cannot_push_a_binary_past_the_limit(): void
+    {
+        // A new 250-part file whose whole flood lands in ONE chunk: its DB
+        // counter is 0 at lookup, so only the in-batch count can stop it.
+        $storage = $this->storage(headerChunkSize: 2_000);
+        $log = Log::spy();
+
+        self::assertSame([], $storage->store($this->headers(1, 1_010), self::GROUP, true));
+
+        $binaryId = (int) DB::table('binaries')->value('id');
+        self::assertSame(1_000, DB::table('parts')->count(), 'parts are taken up to the limit, no further');
+        self::assertSame(10, $storage->overflowSkippedHeaders());
+        self::assertSame(10, $storage->inBatchCappedHeaders());
+        self::assertSame([$binaryId], $storage->inBatchOverflowedBinaryIds());
+        self::assertSame(1_000, (int) DB::table('binaries')->where('id', $binaryId)->value('currentparts'), 'recounted to the limit');
+        $log->shouldHaveReceived('info', ['ingest skipped headers for overflowed binaries', [
+            'group' => self::GROUP['name'],
+            'headers' => 10,
+            'binaries' => [$binaryId],
+            'in_batch_capped_headers' => 10,
+            'in_batch_binaries' => [$binaryId],
+        ]]);
+
+        // Next batch: the raised counter trips the DB guard; nothing in-batch.
+        self::assertSame([], $storage->store($this->headers(1_011, 1_020), self::GROUP, true));
+        self::assertSame(1_000, DB::table('parts')->count());
+        self::assertSame(10, $storage->overflowSkippedHeaders());
+        self::assertSame(0, $storage->inBatchCappedHeaders());
+    }
+
+    public function test_the_in_batch_limit_starts_from_the_db_counter(): void
+    {
+        DB::table('binaries')->insert([
+            'id' => 40, 'binaryhash' => BinaryHandler::binaryHash('Near.File', 'poster@example.com', 1),
+            'name' => 'Near.File', 'collections_id' => 4, 'totalparts' => 250, 'currentparts' => 998, 'filenumber' => 1, 'partsize' => 1,
+        ]);
+        $records = [];
+        for ($i = 0; $i < 5; $i++) {
+            $records[$i] = $this->record(4, 1, 'Near.File', $i + 1, 80_000 + $i);
+        }
+
+        $handler = new BinaryHandler;
+        $resolved = $handler->getOrCreateBinaries($records, 1);
+
+        self::assertCount(5, $resolved);
+        self::assertSame([2 => true, 3 => true, 4 => true], $handler->getOverflowSkippedIndexes(), '998 + 2 reaches the limit');
+        self::assertSame([2 => true, 3 => true, 4 => true], $handler->getInBatchCappedIndexes());
+        self::assertSame([40], $handler->getInBatchOverflowedBinaryIds());
+    }
+
+    public function test_the_recount_drops_an_overflowed_binary_before_reading_its_parts(): void
+    {
+        DB::table('binaries')->insert([
+            ['id' => 10, 'binaryhash' => 'flood', 'name' => 'Flood.File', 'collections_id' => 1,
+                'totalparts' => 250, 'currentparts' => 64_235, 'filenumber' => 1, 'partsize' => 1],
+            ['id' => 20, 'binaryhash' => 'normal', 'name' => 'Normal.File', 'collections_id' => 2,
+                'totalparts' => 250, 'currentparts' => 0, 'partsize' => 0, 'filenumber' => 1],
+        ]);
+        DB::table('parts')->insert([
+            ['binaries_id' => 10, 'number' => 1, 'size' => 100],
+            ['binaries_id' => 20, 'number' => 2, 'size' => 100],
+        ]);
+
+        $partsReads = [];
+        DB::listen(static function ($query) use (&$partsReads): void {
+            if (str_contains($query->sql, 'FROM parts')) {
+                $partsReads[] = $query->bindings;
+            }
+        });
+
+        // The MariaDB chunk path (sqlite can run it: no row needs the
+        // SKIP LOCKED update once the overflowed id is dropped).
+        $handler = new BinaryHandler;
+        $chunk = (new \ReflectionMethod($handler, 'syncPartCountChunk'))->invoke($handler, [10]);
+        self::assertSame([[10], []], $chunk, 'done, so a deferred retry of it resolves');
+        self::assertSame([], $partsReads, 'no parts read for the overflowed binary');
+        self::assertSame(1, $handler->recountOverflowSkips());
+
+        // The sqlite path drops it the same way and still recounts the other.
+        $handler = new BinaryHandler;
+        (new \ReflectionProperty($handler, 'touchedBinaryIds'))->setValue($handler, [10 => true, 20 => true]);
+        self::assertTrue($handler->syncPartCounts());
+        self::assertSame([[20]], $partsReads);
+        self::assertSame(1, $handler->recountOverflowSkips());
+        self::assertSame(64_235, (int) DB::table('binaries')->where('id', 10)->value('currentparts'));
+        self::assertSame(1, (int) DB::table('binaries')->where('id', 20)->value('currentparts'));
     }
 
     public function test_storage_skips_the_flood_without_failing_or_queueing_part_repair(): void
@@ -142,7 +273,7 @@ final class BinaryOverflowGuardTest extends TestCase
         ]]);
     }
 
-    private function storage(): HeaderStorageService
+    private function storage(int $headerChunkSize = 50): HeaderStorageService
     {
         return new HeaderStorageService(
             new CollectionHandler(new class extends CollectionsCleaningService
@@ -152,7 +283,7 @@ final class BinaryOverflowGuardTest extends TestCase
                     return ['id' => self::REGEX_GENERIC_MATCH, 'name' => $subject];
                 }
             }),
-            config: new BinariesConfig(partsChunkSize: 50, headerChunkSize: 50),
+            config: new BinariesConfig(partsChunkSize: 50, headerChunkSize: $headerChunkSize),
             keying: new IngestCollectionKeying([], false),
         );
     }
