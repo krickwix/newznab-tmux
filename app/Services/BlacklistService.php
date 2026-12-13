@@ -109,6 +109,15 @@ class BlacklistService
     /**
      * Query blacklists from DB.
      *
+     * $groupName is an exact group name (every caller passes the name of
+     * the group being scanned or imported): the rows returned are the rules
+     * whose bb.groupname matches that one group. It used to be applied as
+     * `g.name REGEXP <groupName>`, which REGEXP-scanned all ~111k
+     * usenet_groups rows on every call (25.5G index reads in 3.6 days on
+     * prod) and also matched longer names containing it (teevee matched
+     * teevee.x), returning each rule once per such group. The rule set per
+     * active group is unchanged on prod data; only the duplicates are gone.
+     *
      * @return array<string, mixed>
      */
     public function getBlacklist(bool $activeOnly = true, int|string $opType = -1, string $groupName = '', bool $groupRegex = false): array
@@ -121,7 +130,13 @@ class BlacklistService
 
         $joinOperator = $groupRegex ? 'REGEXP' : '=';
         $activeSql = $activeOnly ? 'AND bb.status = 1' : '';
-        $groupSql = $groupName ? ('AND g.name REGEXP '.escapeString($groupName)) : '';
+        $bindings = [];
+        $groupSql = '';
+        if ($groupName !== '') {
+            // Index lookup on usenet_groups.ix_groups_name (one row).
+            $groupSql = 'AND g.name = ?';
+            $bindings[] = $groupName;
+        }
 
         $sql = "
                 SELECT
@@ -131,9 +146,9 @@ class BlacklistService
                 FROM binaryblacklist bb
                 LEFT OUTER JOIN usenet_groups g ON g.name $joinOperator bb.groupname
                 WHERE 1=1 $activeSql $opTypeSql $groupSql
-                ORDER BY coalesce(groupname,'zzz')";
+                ORDER BY coalesce(groupname,'zzz'), bb.id";
 
-        return DB::select($sql);
+        return DB::select($sql, $bindings);
     }
 
     public function getBlacklistByID(int $id): mixed

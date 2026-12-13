@@ -81,6 +81,9 @@ class BinariesService
 
     private int $headersBlackListed = 0;
 
+    /** Per-article junk flagged by HeaderParser (dropped only in enforce mode). */
+    private int $headersJunkFiltered = 0;
+
     private int $invalidDate = 0;
 
     /**
@@ -375,7 +378,7 @@ class BinariesService
         $this->groupMySQL = $groupMySQL;
         $this->last = $last;
         $this->first = $first;
-        $this->notYEnc = $this->headersBlackListed = $this->invalidDate = 0;
+        $this->notYEnc = $this->headersBlackListed = $this->invalidDate = $this->headersJunkFiltered = 0;
         $this->headersReceived = [];
         $this->bodyPreambleStats = [];
         $this->bodyPreambleProbeRequired = [];
@@ -429,6 +432,7 @@ class BinariesService
         $this->headersReceived = $parseResult['received'] ?? [];
         $this->notYEnc = $parseResult['notYEnc'];
         $this->headersBlackListed = $parseResult['blacklisted'];
+        $this->headersJunkFiltered = (int) ($parseResult['junkFiltered'] ?? 0);
         $this->invalidDate = $parseResult['invalidDate'];
 
         // A batch where (nearly) every article has an unparseable date is a protocol fault, not a
@@ -942,34 +946,12 @@ class BinariesService
         $timestamp = null;
 
         do {
-            // Try to get the article date locally first.
-            //
-            // This query joins parts -> binaries -> collections starting from
-            // `parts.number = ?`. The parts table has PRIMARY KEY
-            // (binaries_id, number), so without a separate index on `number`
-            // the planner can only full-scan parts. The
-            // `ix_parts_number` index added in the
-            // 2026_05_05 add_cbp_query_indexes migration makes this an index
-            // lookup; do not drop it without revisiting this call site.
-            // LIMIT 1 is fine because we just need any matching collection
-            // date for the article.
-            $local = DB::select(
-                'SELECT c.date AS date FROM collections c
-                    INNER JOIN binaries b ON(c.id=b.collections_id)
-                    INNER JOIN parts p ON(b.id=p.binaries_id)
-                    WHERE p.number = ?
-                    LIMIT 1',
-                [$currentPost]
-            );
-
-            if (! empty($local)) {
-                $timestamp = NntpArticleDate::timestamp($local[0]->date);
-                if ($timestamp !== null) {
-                    break;
-                }
-            }
-
-            // Try usenet
+            // No local lookup: article numbers are per group, and the old
+            // `parts.number = ?` probe had no group scope, so it could return
+            // another group's collection date. It also kept the 3 GB
+            // ix_parts_number index alive on ~90M part writes a day for a
+            // query p_s showed reading 0 rows in 3.6 days. XOVER is the
+            // authoritative date for this group's article.
             $header = $nntp->getXOVER((string) $currentPost);
             if (! NNTPService::isError($header)) {
                 $timestamp = NntpArticleDate::timestamp($header[0]['Date'] ?? null);
@@ -1325,6 +1307,7 @@ class BinariesService
                 ' received='.\count($this->headersReceived).
                 ' not_yenc='.$this->notYEnc.
                 ' blacklisted='.$this->headersBlackListed.
+                ' junk_filtered='.$this->headersJunkFiltered.
                 ' invalid_date='.$this->invalidDate.
                 ' sample='.implode(',', $sample),
                 __FUNCTION__,
@@ -1517,7 +1500,7 @@ class BinariesService
         cli()->primary(
             'Received '.\count($this->headersReceived).
             ' articles of '.number_format($this->last - $this->first + 1).' requested, '.
-            $this->headersBlackListed.' blacklisted, '.$this->notYEnc.' not yEnc, '.
+            $this->headersBlackListed.' blacklisted, '.$this->headersJunkFiltered.' junk-flagged, '.$this->notYEnc.' not yEnc, '.
             $this->invalidDate.' invalid date.'
         );
 

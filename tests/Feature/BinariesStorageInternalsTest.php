@@ -267,6 +267,16 @@ class BinariesStorageInternalsTest extends TestCase
                 (object) ['binaries_id' => 7, 'parts' => 3, 'bytes' => 300],
                 (object) ['binaries_id' => 9, 'parts' => 1, 'bytes' => 50],
             ]);
+        DB::shouldReceive('beginTransaction')->once();
+        DB::shouldReceive('select')
+            ->once()
+            ->with(
+                Mockery::on(static fn (string $sql): bool => str_starts_with($sql, 'SELECT id FROM binaries')
+                    && str_contains($sql, 'FOR UPDATE SKIP LOCKED')),
+                [7, 9],
+            )
+            ->andReturn([(object) ['id' => 7], (object) ['id' => 9]]);
+        DB::shouldReceive('commit')->once();
         DB::shouldReceive('statement')
             ->once()
             ->with(

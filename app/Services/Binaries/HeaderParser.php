@@ -6,6 +6,7 @@ namespace App\Services\Binaries;
 
 use App\Services\BlacklistService;
 use App\Services\NNTP\NntpArticleDate;
+use Illuminate\Support\Facades\Log;
 
 /**
  * Parses and filters raw NNTP headers.
@@ -24,12 +25,45 @@ final class HeaderParser
 
     private int $obfuscationNormalized = 0;
 
+    /** Articles the junk filter flagged (shadow) or dropped (enforce) in this batch. */
+    private int $junkFiltered = 0;
+
+    public const JUNK_FILTER_OFF = 'off';
+
+    public const JUNK_FILTER_SHADOW = 'shadow';
+
+    public const JUNK_FILTER_ENFORCE = 'enforce';
+
+    private string $junkFilterMode;
+
+    private PerArticleObfuscationDetector $junkDetector;
+
     public function __construct(
         ?BlacklistService $blacklistService = null,
-        ?ObfuscatedSubjectNormalizer $obfuscatedSubjectNormalizer = null
+        ?ObfuscatedSubjectNormalizer $obfuscatedSubjectNormalizer = null,
+        ?string $junkFilterMode = null,
+        ?int $junkFilterMinNames = null,
     ) {
         $this->blacklistService = $blacklistService ?? new BlacklistService;
         $this->obfuscatedSubjectNormalizer = $obfuscatedSubjectNormalizer ?? new ObfuscatedSubjectNormalizer;
+
+        $mode = strtolower(trim((string) ($junkFilterMode ?? self::configValue('nntmux.ingest_junk_filter_mode', self::JUNK_FILTER_SHADOW))));
+        $this->junkFilterMode = \in_array($mode, [self::JUNK_FILTER_OFF, self::JUNK_FILTER_SHADOW, self::JUNK_FILTER_ENFORCE], true)
+            ? $mode
+            : self::JUNK_FILTER_SHADOW;
+        $this->junkDetector = new PerArticleObfuscationDetector(
+            max(2, $junkFilterMinNames ?? (int) self::configValue('nntmux.ingest_junk_filter_min_names', 5))
+        );
+    }
+
+    /** The parser is also built outside a booted app (plain unit tests). */
+    private static function configValue(string $key, mixed $default): mixed
+    {
+        try {
+            return config($key, $default);
+        } catch (\Throwable) {
+            return $default;
+        }
     }
 
     /**
@@ -41,6 +75,7 @@ final class HeaderParser
         $this->blacklisted = 0;
         $this->invalidDate = 0;
         $this->obfuscationNormalized = 0;
+        $this->junkFiltered = 0;
     }
 
     /**
@@ -137,6 +172,12 @@ final class HeaderParser
             }
         }
 
+        // Part repair fetches only missing articles: too few to judge, and
+        // the purge still covers whatever slips through there.
+        if (! $partRepair && $this->junkFilterMode !== self::JUNK_FILTER_OFF && $parsed !== []) {
+            $parsed = $this->filterPerArticleObfuscation($parsed, $groupName);
+        }
+
         return [
             'headers' => array_column($parsed, 'header'),
             'repaired' => $headersRepaired,
@@ -145,7 +186,42 @@ final class HeaderParser
             'blacklisted' => $this->blacklisted,
             'invalidDate' => $this->invalidDate,
             'obfuscationNormalized' => $this->obfuscationNormalized,
+            'junkFiltered' => $this->junkFiltered,
+            'junkFilterMode' => $this->junkFilterMode,
         ];
+    }
+
+    /**
+     * Shadow: count and log what would be dropped, keep everything.
+     * Enforce: drop it like a blacklisted header -- still in 'received', so
+     * the cursor advances past it and it is never queued for part repair.
+     *
+     * @param  list<array{header: array<string, mixed>, repaired: bool}>  $parsed
+     * @return list<array{header: array<string, mixed>, repaired: bool}>
+     */
+    private function filterPerArticleObfuscation(array $parsed, string $groupName): array
+    {
+        $result = $this->junkDetector->detect(array_column($parsed, 'header'));
+        $this->junkFiltered = \count($result['flagged']);
+        if ($this->junkFiltered === 0) {
+            return $parsed;
+        }
+
+        $enforce = $this->junkFilterMode === self::JUNK_FILTER_ENFORCE;
+        Log::info('ingest per-article junk filter', [
+            'mode' => $this->junkFilterMode,
+            'group' => $groupName,
+            'articles' => \count($parsed),
+            $enforce ? 'dropped' : 'would_drop' => $this->junkFiltered,
+            'keys' => \count($result['groups']),
+            'top' => \array_slice($result['groups'], 0, 3, true),
+        ]);
+
+        if (! $enforce) {
+            return $parsed;
+        }
+
+        return array_values(array_diff_key($parsed, $result['flagged']));
     }
 
     /**
@@ -173,6 +249,15 @@ final class HeaderParser
     public function getBlacklistedCount(): int
     {
         return $this->blacklisted;
+    }
+
+    /**
+     * Articles flagged as per-article-obfuscated junk in the last batch
+     * (dropped in enforce mode, only counted in shadow mode).
+     */
+    public function getJunkFilteredCount(): int
+    {
+        return $this->junkFiltered;
     }
 
     /**

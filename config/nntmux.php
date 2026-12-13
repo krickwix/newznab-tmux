@@ -569,6 +569,14 @@ return [
         explode(',', (string) env('NNTMUX_INGEST_COLLECTION_KEYING_GROUPS', '')),
     )))),
 
+    // Per-article-obfuscated junk filter in HeaderParser (PerArticleObfuscationDetector):
+    // off | shadow (count + one log line per batch, drop nothing) | enforce (drop
+    // like a blacklisted header).
+    // HeaderParser maps blank or unknown values to shadow.
+    'ingest_junk_filter_mode' => strtolower(trim((string) env('NNTMUX_INGEST_JUNK_FILTER_MODE', 'shadow'))),
+    // Singleton names one (poster, [k/N], total parts) group needs before it is flagged.
+    'ingest_junk_filter_min_names' => filter_var(env('NNTMUX_INGEST_JUNK_FILTER_MIN_NAMES'), FILTER_VALIDATE_INT, ['options' => ['default' => 5, 'min_range' => 2]]),
+
     // Temporary companion to the above (design section 4): on a key miss, look
     // up the LEGACY `name . partCount` key and adopt that collection, so a
     // posting that was mid-flight when the flag flipped keeps landing where its

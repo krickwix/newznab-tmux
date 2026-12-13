@@ -747,18 +747,83 @@ final class BinaryHandler
             return true;
         }
 
-        $selects = [];
-        $bindings = [];
+        /** @var array<int, array{0:int,1:int}> $byId */
+        $byId = [];
         foreach ($counts as $row) {
-            $selects[] = 'SELECT ? AS id, ? AS parts, ? AS bytes';
-            array_push($bindings, (int) $row->binaries_id, (int) $row->parts, (int) $row->bytes);
+            $byId[(int) $row->binaries_id] = [(int) $row->parts, (int) $row->bytes];
         }
 
-        return DB::statement(
-            'UPDATE binaries b INNER JOIN ('.implode(' UNION ALL ', $selects).') u ON u.id = b.id '
-            .'SET b.currentparts = GREATEST(b.currentparts, u.parts), b.partsize = GREATEST(b.partsize, u.bytes)',
-            $bindings,
-        );
+        $skipped = $this->syncPartCountsWithoutWaiting($byId);
+
+        // Rows another transaction holds right now (typically a chunk that is
+        // writing the same file). One autocommit statement per row: it may
+        // wait, but it holds no other binaries lock while waiting, so it can
+        // never close a lock cycle with a chunk transaction.
+        foreach ($skipped as $id) {
+            [$parts, $bytes] = $byId[$id];
+            // Idempotent: a failure here makes syncPartCounts() retry the
+            // whole chunk, which recounts and reapplies GREATEST().
+            DB::statement(
+                'UPDATE binaries SET currentparts = GREATEST(currentparts, ?), partsize = GREATEST(partsize, ?) WHERE id = ?',
+                [$parts, $bytes, $id],
+            );
+        }
+
+        return true;
+    }
+
+    /**
+     * Update every row nobody else holds, in one short transaction that never
+     * waits. The v308 multi-row UPDATE took its row locks one by one; while
+     * it waited on a binary that a chunk transaction had just written, it
+     * held the rows it had already updated, and that chunk's INSERT IGNORE
+     * INTO parts then waited on one of them for the parts FK S lock -- a
+     * cross-table cycle (~1.1 deadlocks/min on prod) that id sorting cannot
+     * break. SKIP LOCKED makes this side wait-free, so the cycle cannot form.
+     *
+     * @param  array<int, array{0:int,1:int}>  $byId  binaries id => [parts, bytes], ascending ids
+     * @return list<int> ids that were locked by another transaction and still need an update
+     */
+    private function syncPartCountsWithoutWaiting(array $byId): array
+    {
+        $ids = array_keys($byId);
+        $placeholders = implode(',', array_fill(0, \count($ids), '?'));
+
+        DB::beginTransaction();
+        try {
+            $locked = array_map(
+                static fn (object $row): int => (int) $row->id,
+                DB::select(
+                    "SELECT id FROM binaries WHERE id IN ({$placeholders}) ORDER BY id FOR UPDATE SKIP LOCKED",
+                    $ids,
+                ),
+            );
+
+            if ($locked !== []) {
+                $selects = [];
+                $bindings = [];
+                foreach ($locked as $id) {
+                    $selects[] = 'SELECT ? AS id, ? AS parts, ? AS bytes';
+                    array_push($bindings, $id, $byId[$id][0], $byId[$id][1]);
+                }
+
+                DB::statement(
+                    'UPDATE binaries b INNER JOIN ('.implode(' UNION ALL ', $selects).') u ON u.id = b.id '
+                    .'SET b.currentparts = GREATEST(b.currentparts, u.parts), b.partsize = GREATEST(b.partsize, u.bytes)',
+                    $bindings,
+                );
+            }
+
+            DB::commit();
+        } catch (Throwable $e) {
+            DB::rollBack();
+
+            throw $e;
+        }
+
+        // Also returns ids deleted since the count was read (not lockable);
+        // their single-row UPDATE matches nothing, which is harmless.
+        return array_values(array_diff($ids, $locked));
     }
 
     /**
