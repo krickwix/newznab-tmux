@@ -22,6 +22,12 @@ namespace App\Services\Binaries;
  * (at most one per file per edge), so reaching the threshold would need
  * several parallel releases by one poster with the same file count and the
  * same part count per file, all cut at the same file by the batch edge.
+ *
+ * Single-article files (total part count <= 1) are never flagged: hex-named
+ * posters put up bursts of `[001/001] "<hex>.bin" yEnc (1/1)` posts, each
+ * with its own name. Every one is complete at insert and becomes a release
+ * (cat 20), so it is not purge junk -- flagging it would only lose releases
+ * (435-1,302/day measured, audit it2 J1).
  */
 final class PerArticleObfuscationDetector
 {
@@ -42,6 +48,10 @@ final class PerArticleObfuscationDetector
         foreach ($headers as $index => $header) {
             $matches = $header['matches'] ?? null;
             if (! \is_array($matches) || ! isset($matches[1], $matches[3]) || ! \is_string($matches[1])) {
+                continue;
+            }
+            // A one-part file is complete on arrival; see the class comment.
+            if ((int) $matches[3] <= 1) {
                 continue;
             }
             if (preg_match(self::SHAPE, $matches[1], $shape) !== 1) {

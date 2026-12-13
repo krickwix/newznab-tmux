@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Services\Binaries;
 
 use App\Services\BlacklistService;
+use App\Services\Metrics\IngestJunkFilterTelemetry;
 use App\Services\NNTP\NntpArticleDate;
 use Illuminate\Support\Facades\Log;
 
@@ -28,6 +29,9 @@ final class HeaderParser
     /** Articles the junk filter flagged (shadow) or dropped (enforce) in this batch. */
     private int $junkFiltered = 0;
 
+    /** Articles the junk filter actually removed from this batch (enforce, allowlisted group). */
+    private int $junkDropped = 0;
+
     public const JUNK_FILTER_OFF = 'off';
 
     public const JUNK_FILTER_SHADOW = 'shadow';
@@ -38,11 +42,26 @@ final class HeaderParser
 
     private PerArticleObfuscationDetector $junkDetector;
 
+    /**
+     * Groups where enforce really drops (lower-case names, as keys). In every
+     * other group enforce behaves as shadow: count and log, keep the article.
+     *
+     * @var array<string, true>
+     */
+    private array $junkFilterEnforceGroups;
+
+    private IngestJunkFilterTelemetry $junkTelemetry;
+
+    /**
+     * @param  list<string>|null  $junkFilterEnforceGroups  null = config('nntmux.ingest_junk_filter_enforce_groups')
+     */
     public function __construct(
         ?BlacklistService $blacklistService = null,
         ?ObfuscatedSubjectNormalizer $obfuscatedSubjectNormalizer = null,
         ?string $junkFilterMode = null,
         ?int $junkFilterMinNames = null,
+        ?array $junkFilterEnforceGroups = null,
+        ?IngestJunkFilterTelemetry $junkTelemetry = null,
     ) {
         $this->blacklistService = $blacklistService ?? new BlacklistService;
         $this->obfuscatedSubjectNormalizer = $obfuscatedSubjectNormalizer ?? new ObfuscatedSubjectNormalizer;
@@ -54,6 +73,30 @@ final class HeaderParser
         $this->junkDetector = new PerArticleObfuscationDetector(
             max(2, $junkFilterMinNames ?? (int) self::configValue('nntmux.ingest_junk_filter_min_names', 5))
         );
+        $groups = $junkFilterEnforceGroups
+            ?? (array) self::configValue('nntmux.ingest_junk_filter_enforce_groups', ['alt.binaries.boneless']);
+        $this->junkFilterEnforceGroups = [];
+        foreach ($groups as $group) {
+            $group = strtolower(trim((string) $group));
+            if ($group !== '') {
+                $this->junkFilterEnforceGroups[$group] = true;
+            }
+        }
+        $this->junkTelemetry = $junkTelemetry ?? new IngestJunkFilterTelemetry;
+    }
+
+    /**
+     * The mode that applies to one group: enforce only drops in allowlisted
+     * groups and degrades to shadow everywhere else.
+     */
+    public function junkFilterModeFor(string $groupName): string
+    {
+        if ($this->junkFilterMode === self::JUNK_FILTER_ENFORCE
+            && ! isset($this->junkFilterEnforceGroups[strtolower(trim($groupName))])) {
+            return self::JUNK_FILTER_SHADOW;
+        }
+
+        return $this->junkFilterMode;
     }
 
     /** The parser is also built outside a booted app (plain unit tests). */
@@ -76,6 +119,7 @@ final class HeaderParser
         $this->invalidDate = 0;
         $this->obfuscationNormalized = 0;
         $this->junkFiltered = 0;
+        $this->junkDropped = 0;
     }
 
     /**
@@ -187,14 +231,16 @@ final class HeaderParser
             'invalidDate' => $this->invalidDate,
             'obfuscationNormalized' => $this->obfuscationNormalized,
             'junkFiltered' => $this->junkFiltered,
-            'junkFilterMode' => $this->junkFilterMode,
+            'junkDropped' => $this->junkDropped,
+            'junkFilterMode' => $this->junkFilterModeFor($groupName),
         ];
     }
 
     /**
      * Shadow: count and log what would be dropped, keep everything.
-     * Enforce: drop it like a blacklisted header -- still in 'received', so
-     * the cursor advances past it and it is never queued for part repair.
+     * Enforce (allowlisted group only): drop it like a blacklisted header --
+     * still in 'received', so the cursor advances past it and it is never
+     * queued for part repair. Enforce in any other group acts as shadow.
      *
      * @param  list<array{header: array<string, mixed>, repaired: bool}>  $parsed
      * @return list<array{header: array<string, mixed>, repaired: bool}>
@@ -207,9 +253,17 @@ final class HeaderParser
             return $parsed;
         }
 
-        $enforce = $this->junkFilterMode === self::JUNK_FILTER_ENFORCE;
+        $mode = $this->junkFilterModeFor($groupName);
+        $enforce = $mode === self::JUNK_FILTER_ENFORCE;
+        $this->junkTelemetry->record(
+            isset($this->junkFilterEnforceGroups[strtolower(trim($groupName))])
+                ? strtolower(trim($groupName))
+                : IngestJunkFilterTelemetry::OTHER_GROUP,
+            $mode,
+            $this->junkFiltered,
+        );
         Log::info('ingest per-article junk filter', [
-            'mode' => $this->junkFilterMode,
+            'mode' => $mode,
             'group' => $groupName,
             'articles' => \count($parsed),
             $enforce ? 'dropped' : 'would_drop' => $this->junkFiltered,
@@ -220,6 +274,8 @@ final class HeaderParser
         if (! $enforce) {
             return $parsed;
         }
+
+        $this->junkDropped = $this->junkFiltered;
 
         return array_values(array_diff_key($parsed, $result['flagged']));
     }
@@ -258,6 +314,15 @@ final class HeaderParser
     public function getJunkFilteredCount(): int
     {
         return $this->junkFiltered;
+    }
+
+    /**
+     * Articles the junk filter removed from the last batch (0 unless enforce
+     * applied to its group).
+     */
+    public function getJunkDroppedCount(): int
+    {
+        return $this->junkDropped;
     }
 
     /**
