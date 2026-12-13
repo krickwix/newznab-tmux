@@ -124,6 +124,23 @@ return [
     // so a revisit set smaller than the budget is not re-read every cycle. 0 disables.
     'namefix_revisit_min_sweep_seconds' => max(0, (int) env('NNTMUX_NAMEFIX_REVISIT_MIN_SWEEP_SECONDS', 3600)),
     'distributed_release_sweep_groups' => min(10, max(1, (int) env('NNTMUX_DISTRIBUTED_RELEASE_SWEEP_GROUPS', 1))),
+    // In-process releases lane: a group with no collection at filecheck 2, 3,
+    // 15 or 16 (an indexed EXISTS, under 1 ms) whose last full pump pass
+    // created nothing and finished inside its deadline is skipped until
+    // idle_full_pass_seconds have passed since that pass. The full pass (scan
+    // windows, stage 6 forced completion, stuck/retention cleanup) still runs
+    // for every group at least that often. Off, or 0 seconds, runs every
+    // selected group on every pass (the old behaviour). Blank env keeps the
+    // defaults.
+    'releases_idle_probe' => (static fn (mixed $value): bool => is_bool($value)
+        ? $value
+        : (trim((string) $value) === '' ? true : (filter_var($value, FILTER_VALIDATE_BOOL, FILTER_NULL_ON_FAILURE) ?? true))
+    )(env('NNTMUX_RELEASES_IDLE_PROBE')),
+    'releases_idle_full_pass_seconds' => min(3600, max(0, (int) filter_var(
+        env('NNTMUX_RELEASES_IDLE_FULL_PASS_SECONDS'),
+        FILTER_VALIDATE_INT,
+        ['options' => ['default' => 60]]
+    ))),
     // Smallest remaining range the backfill lane will work. It is also the
     // floor the orchestrator's candidate query and permit gate must respect:
     // granting a permit the lane would skip leaves orchestrator_bf_permit set

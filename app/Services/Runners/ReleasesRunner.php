@@ -9,6 +9,7 @@ use App\Models\UsenetGroup;
 use App\Services\Metrics\DistributedWorkerTelemetry;
 use App\Services\ReleaseProcessingService;
 use App\Services\Releases\ReleasePump;
+use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Concurrency;
 use Illuminate\Support\Facades\DB;
@@ -87,7 +88,7 @@ class ReleasesRunner extends BaseRunner
         }
 
         if (self::releasesRunnerMode() === 'inprocess') {
-            $this->runReleasePassesInProcess($uGroups);
+            $this->runInProcess($uGroups);
 
             return;
         }
@@ -135,6 +136,154 @@ class ReleasesRunner extends BaseRunner
     }
 
     /**
+     * @param  array<int, array{id: int|string, name: string}>  $groups
+     */
+    protected function runInProcess(array $groups): void
+    {
+        $idleProbe = self::idleProbeEnabled();
+        if ($idleProbe) {
+            $groups = $this->skipIdleGroups($groups);
+            if ($groups === []) {
+                return;
+            }
+        }
+        $this->runReleasePassesInProcess($groups, $idleProbe);
+    }
+
+    public static function idleProbeEnabled(): bool
+    {
+        return config('nntmux.releases_idle_probe', true) !== false
+            && (int) config('nntmux.releases_idle_full_pass_seconds', 60) > 0;
+    }
+
+    /**
+     * Collections in these states are work the pump does on its next pass:
+     * 3 is drained into releases, 2 is sized, 15/16 are settled by stages
+     * 4/5. Everything else (0, 1, 4) only moves when new parts arrive or a
+     * time threshold passes, which the periodic full pass covers.
+     */
+    public const string IDLE_PROBE_SQL = 'SELECT g.id FROM usenet_groups g
+            WHERE g.id IN (%s)
+              AND EXISTS(SELECT 1 FROM collections c
+                         WHERE c.groups_id = g.id AND c.filecheck IN (2, 3, 15, 16))';
+
+    private const string IDLE_PASS_KEY = 'nntmux:releases:idle-full-pass:';
+
+    /**
+     * Drop groups with nothing the pump must act on right now; their scans
+     * and time-driven stages wait for the next periodic full pass.
+     *
+     * A group is skipped only when the probe finds none of its collections in
+     * a state the pump acts on right away AND its last full pass created no
+     * release, did not run out of time and did not fail, AND that pass was
+     * less than releases_idle_full_pass_seconds ago. Every other group runs
+     * the unchanged pump. Any probe or cache failure runs the group.
+     *
+     * Before this, 417 of 462 group passes found nothing, yet each re-read
+     * ~2000-id scan windows per stage: 126k rows and ~3.4 s of DB execute
+     * time per 7-group cycle every ~19 s.
+     *
+     * @param  array<int, array{id: int|string, name: string}>  $groups
+     * @return array<int, array{id: int|string, name: string}>
+     */
+    protected function skipIdleGroups(array $groups): array
+    {
+        $groupIds = array_values(array_unique(array_map(static fn (array $group): int => (int) $group['id'], $groups)));
+        if ($groupIds === []) {
+            return $groups;
+        }
+
+        try {
+            $busy = array_fill_keys($this->groupsWithPendingWork($groupIds), true);
+        } catch (\Throwable $e) {
+            Log::warning('Release idle probe failed, running every group: '.$e->getMessage());
+
+            return $groups;
+        }
+
+        $interval = (int) config('nntmux.releases_idle_full_pass_seconds', 60);
+        $now = $this->wallClock();
+        $run = [];
+        $skipped = [];
+        foreach ($groups as $group) {
+            $groupId = (int) $group['id'];
+            $lastIdlePass = isset($busy[$groupId]) ? null : $this->lastIdlePassAt($groupId);
+            if ($lastIdlePass !== null && $now - $lastIdlePass < $interval) {
+                $skipped[] = $groupId;
+
+                continue;
+            }
+            $run[] = $group;
+        }
+
+        if ($skipped !== []) {
+            echo sprintf(
+                'Release idle probe: skipped=%d ran=%d groups=%s',
+                \count($skipped),
+                \count($run),
+                implode(',', $skipped),
+            ).PHP_EOL;
+        }
+
+        return $run;
+    }
+
+    /**
+     * @param  list<int>  $groupIds
+     * @return list<int>
+     */
+    protected function groupsWithPendingWork(array $groupIds): array
+    {
+        $sql = sprintf(self::IDLE_PROBE_SQL, implode(', ', array_fill(0, \count($groupIds), '?')));
+
+        return array_values(array_map(
+            static fn (object $row): int => (int) $row->id,
+            DB::select($sql, $groupIds),
+        ));
+    }
+
+    protected function wallClock(): int
+    {
+        return time();
+    }
+
+    private function idlePassStore(): Repository
+    {
+        return Cache::store((string) config('nntmux.distributed_lock_store', 'redis'));
+    }
+
+    private function lastIdlePassAt(int $groupId): ?int
+    {
+        try {
+            $value = $this->idlePassStore()->get(self::IDLE_PASS_KEY.$groupId);
+        } catch (\Throwable) {
+            return null;
+        }
+
+        return is_numeric($value) ? (int) $value : null;
+    }
+
+    /**
+     * Remember when a group last ran a full pass that found nothing, or
+     * forget it so the next pass runs in full.
+     */
+    private function recordIdlePassOutcome(string $groupId, ?bool $idle): void
+    {
+        try {
+            $store = $this->idlePassStore();
+            $key = self::IDLE_PASS_KEY.$groupId;
+            if ($idle === true) {
+                // Expires on its own so a stopped lane leaves nothing behind.
+                $store->put($key, $this->wallClock(), max(60, 2 * (int) config('nntmux.releases_idle_full_pass_seconds', 60)));
+            } else {
+                $store->forget($key);
+            }
+        } catch (\Throwable) {
+            // Without the marker the group simply runs in full next pass.
+        }
+    }
+
+    /**
      * Run each group's bounded release pump in this already-booted process,
      * one group after another, instead of paying a Laravel bootstrap per
      * group in a `releases:process` child. The lane is supply-bound, so the
@@ -147,8 +296,9 @@ class ReleasesRunner extends BaseRunner
      * inside it -- a child process used to get all of that from exiting.
      *
      * @param  array<int, array{id: int|string, name: string}>  $groups
+     * @param  bool  $recordIdleOutcome  remember which groups found nothing, for skipIdleGroups()
      */
-    protected function runReleasePassesInProcess(array $groups): void
+    protected function runReleasePassesInProcess(array $groups, bool $recordIdleOutcome = false): void
     {
         $total = \count($groups);
         $deadlineSeconds = (int) config('nntmux.distributed_release_pump_deadline_seconds', 25);
@@ -160,9 +310,11 @@ class ReleasesRunner extends BaseRunner
         foreach (array_values($groups) as $index => $group) {
             $groupId = (string) $group['id'];
             $pump = null;
+            $idle = false;
             try {
                 $pump = $this->makeReleasePump();
                 $result = $pump->run($groupId, $deadlineSeconds, $batchSize);
+                $idle = $result['created'] === 0 && $result['budget_exhausted'] === false;
                 if ($result['created'] > 0) {
                     $this->releaseTelemetry()->recordItem('releases', 'release', 'created', $result['created']);
                 }
@@ -179,6 +331,9 @@ class ReleasesRunner extends BaseRunner
                 ]);
                 echo sprintf('Release pass for group %s failed: %s', $groupId, $e->getMessage()).PHP_EOL;
             } finally {
+                if ($recordIdleOutcome) {
+                    $this->recordIdlePassOutcome($groupId, $idle);
+                }
                 $this->rollBackLeakedTransaction($groupId);
                 unset($pump);
                 gc_collect_cycles();
