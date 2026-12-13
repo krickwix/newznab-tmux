@@ -27,6 +27,10 @@ return [
     'concurrency_timeout' => env('NN_CONCURRENCY_TIMEOUT'),
     'stream_fork_output' => env('STREAM_FORK_OUTPUT', false),
     'inline_nzb_creation' => (bool) env('NNTMUX_INLINE_NZB_CREATION', true),
+    // Post-processing fan-out: true groups the GUID buckets into at most
+    // N (thread count) `postprocess:guid` children, each walking its buckets
+    // serially; false spawns one child per bucket (the pre-batching path).
+    'postprocess_batched_guids' => filter_var(env('NNTMUX_POSTPROCESS_BATCHED_GUIDS', true), FILTER_VALIDATE_BOOL, ['flags' => FILTER_NULL_ON_FAILURE]) ?? true,
     'build_version' => env('NNTMUX_BUILD_VERSION', 'unknown'),
     'distributed_nzb_limit' => (int) env('NNTMUX_DISTRIBUTED_NZB_LIMIT', 1),
     // Hard ceiling on the releases one dedicated NZB worker cycle may attempt,

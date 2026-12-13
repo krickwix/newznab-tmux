@@ -13,6 +13,7 @@ use App\Services\NNTP\NNTPService;
 use App\Services\Nzb\NzbContentsService;
 use App\Services\Nzb\NzbParserService;
 use App\Services\Nzb\NzbService;
+use App\Services\Releases\ReleaseBrowseService;
 use dariusiii\rarinfo\Par2Info;
 use dariusiii\rarinfo\SfvInfo;
 use Illuminate\Support\Facades\Cache;
@@ -803,7 +804,10 @@ class NfoService
     {
         $query = Release::query()
             ->whereBetween('nfostatus', [$this->getMaxRetries(), self::NFO_UNPROC])
-            ->where('nzbstatus', NzbService::NZB_ADDED);
+            ->where('nzbstatus', NzbService::NZB_ADDED)
+            // The additional pass marks passworded RARs PASSWD_RAR and removecrap
+            // deletes them soon after; fetching an NFO for them is wasted work.
+            ->where('passwordstatus', '<>', ReleaseBrowseService::PASSWD_RAR);
 
         if ($guidChar !== '') {
             $query->where('leftguid', $guidChar);
@@ -938,7 +942,7 @@ class NfoService
 
     /**
      * Get a string like this:
-     * "AND r.nfostatus BETWEEN -8 AND -1 AND r.nzbstatus = 1 AND r.size < 1073741824 AND r.size > 1048576"
+     * "AND r.nfostatus BETWEEN -8 AND -1 AND r.nzbstatus = 1 AND r.passwordstatus <> 1 AND r.size < 1073741824 AND r.size > 1048576"
      * To use in a query.
      *
      *
@@ -954,10 +958,11 @@ class NfoService
         $maxRetries = ($dummy >= 0 ? -($dummy + 1) : self::NFO_UNPROC);
 
         return sprintf(
-            'AND r.nfostatus BETWEEN %d AND %d AND r.nzbstatus = %d %s %s',
+            'AND r.nfostatus BETWEEN %d AND %d AND r.nzbstatus = %d AND r.passwordstatus <> %d %s %s',
             ($maxRetries < -8 ? -8 : $maxRetries),
             self::NFO_UNPROC,
             NzbService::NZB_ADDED,
+            ReleaseBrowseService::PASSWD_RAR,
             ($maxSize > 0 ? ('AND r.size < '.($maxSize * 1073741824)) : ''),
             ($minSize > 0 ? ('AND r.size > '.($minSize * 1048576)) : '')
         );
