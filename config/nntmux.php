@@ -412,6 +412,10 @@ return [
         // hold before it publishes fail_safe (it blocks backfill admission at
         // once either way). Current-wait and row-lock rate breaches, and the
         // memory/CPU/storage gates, stay immediate. 1 = previous behaviour.
+        // Trailing window nntmux_orchestrator_release_yield_per_minute is
+        // measured over. Releases land in batches, so a one-cycle delta read
+        // 0 on most samples.
+        'release_yield_window_seconds' => min(3600, max(60, (int) filter_var(env('NNTMUX_ORCHESTRATOR_RELEASE_YIELD_WINDOW_SECONDS'), FILTER_VALIDATE_INT, ['options' => ['default' => 600]]))),
         'database_soft_breach_consecutive' => min(10, max(1, (int) filter_var(env('NNTMUX_ORCHESTRATOR_DB_SOFT_BREACH_CONSECUTIVE'), FILTER_VALIDATE_INT, ['options' => ['default' => 2]]))),
         'database_current_wait_hard_seconds' => min(300, max(15, (int) env('NNTMUX_ORCHESTRATOR_DB_CURRENT_WAIT_HARD_SECONDS', 30))),
         'database_profile_stable_seconds' => min(600, max(30, (int) env('NNTMUX_ORCHESTRATOR_DB_PROFILE_STABLE_SECONDS', 120))),

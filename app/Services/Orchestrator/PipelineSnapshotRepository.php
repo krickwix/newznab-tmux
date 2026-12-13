@@ -453,9 +453,9 @@ class PipelineSnapshotRepository
         $releaseCreatedTotal = $workerTelemetry['available']
             ? (int) ($workerTelemetry['workers']['releases']['items']['release']['created'] ?? 0)
             : (int) ($previous['release_created_total'] ?? 0);
-        $releaseYield = $workerTelemetry['available']
-            ? $this->releaseYieldPerMinute($releaseCreatedTotal, $previous, $now)
-            : null;
+        [$releaseYield, $releaseCreatedSamples] = $workerTelemetry['available']
+            ? $this->releaseYield($releaseCreatedTotal, $previous, $now)
+            : [null, []];
         $deadlocks = isset($status['Innodb_deadlocks']) ? (int) $status['Innodb_deadlocks'] : null;
         $waits = isset($status['Innodb_row_lock_current_waits']) ? (int) $status['Innodb_row_lock_current_waits'] : null;
         $rowLockWaits = isset($status['Innodb_row_lock_waits']) ? (int) $status['Innodb_row_lock_waits'] : null;
@@ -535,6 +535,7 @@ class PipelineSnapshotRepository
             safetySampleSource: $signals['sample_source'] ?? 'live',
             safetySampleAgeSeconds: $signals['sample_age_seconds'] ?? 0,
             backlogProjectionEwmaPerMinute: $projectionEwma,
+            releaseCreatedSamples: $releaseCreatedSamples,
         );
     }
 
@@ -1931,7 +1932,8 @@ class PipelineSnapshotRepository
     }
 
     /**
-     * Committed releases per minute, or null when it cannot be measured.
+     * Committed releases per minute over a trailing window, or null when it
+     * cannot be measured, plus the sample ring to persist.
      *
      * Returning 0.0 for an unusable window made a stale reading
      * indistinguishable from a genuinely idle pipeline: the controller loops
@@ -1939,10 +1941,20 @@ class PipelineSnapshotRepository
      * yield while releases were still landing, and recovery treated that as an
      * unproductive pipeline. Null means "no information".
      *
-     * @param  array<string, int|float>|null  $previous
+     * Releases land in batches, so a one-cycle (~20 s) delta read 0 on 57% of
+     * samples over 24 h while the smoothed rate was 5.3/min. The yield is now
+     * the counter delta from the newest sample at least
+     * release_yield_window_seconds old (default 600), or from the oldest one
+     * while the ring is still warming up. The ring only ever extends across
+     * fresh, monotonic, same-schema observations; anything else resets it to
+     * the current sample and reports null exactly as before.
+     *
+     * @param  array<string, mixed>|null  $previous
+     * @return array{0: ?float, 1: list<array{0: int, 1: int}>}
      */
-    private function releaseYieldPerMinute(int $releaseCreatedTotal, ?array $previous, int $now): ?float
+    private function releaseYield(int $releaseCreatedTotal, ?array $previous, int $now): array
     {
+        $current = [$now, $releaseCreatedTotal];
         $previousObservedAt = (int) ($previous['observed_at'] ?? 0);
         $previousTotal = (int) ($previous['release_created_total'] ?? $releaseCreatedTotal);
         $elapsed = $now - $previousObservedAt;
@@ -1953,9 +1965,46 @@ class PipelineSnapshotRepository
             // so the delta is meaningless rather than zero.
             || $releaseCreatedTotal < $previousTotal
         ) {
-            return null;
+            return [null, [$current]];
         }
 
-        return ($releaseCreatedTotal - $previousTotal) * 60 / $elapsed;
+        $window = $this->boundedIntConfig('release_yield_window_seconds', 600, 60, 3_600);
+        $ring = [];
+        $stored = $previous['release_created_samples'] ?? [];
+        foreach (is_array($stored) ? $stored : [] as $sample) {
+            if (! is_array($sample) || ! isset($sample[0], $sample[1])) {
+                $ring = [];
+                break;
+            }
+            $at = (int) $sample[0];
+            $total = (int) $sample[1];
+            $last = $ring === [] ? null : $ring[array_key_last($ring)];
+            // Strictly older than the previous observation and monotonic in
+            // both time and count, or the stored ring is not trusted at all.
+            if ($at <= 0 || $at > $previousObservedAt || $total > $previousTotal
+                || ($last !== null && ($at <= $last[0] || $total < $last[1]))
+            ) {
+                $ring = [];
+                break;
+            }
+            $ring[] = [$at, $total];
+        }
+        $last = $ring === [] ? null : $ring[array_key_last($ring)];
+        if ($last === null || $last[0] < $previousObservedAt) {
+            $ring[] = [$previousObservedAt, $previousTotal];
+        }
+        $ring[] = $current;
+
+        $anchor = 0;
+        foreach ($ring as $index => $sample) {
+            if ($sample[0] <= $now - $window) {
+                $anchor = $index;
+            }
+        }
+        // Keep the anchor and everything newer; bound the ring regardless.
+        $ring = array_slice($ring, max($anchor, count($ring) - 256));
+        [$anchorAt, $anchorTotal] = $ring[0];
+
+        return [(float) (($releaseCreatedTotal - $anchorTotal) * 60 / ($now - $anchorAt)), $ring];
     }
 }

@@ -106,6 +106,10 @@ final readonly class PipelineSnapshot
         // triggers publish fail_safe only once this reaches the configured
         // count.
         public int $databaseSoftBreachStreak = 0,
+        // Trailing (observed_at, release_created_total) samples the release
+        // yield is measured over.
+        /** @var list<array{0: int, 1: int}> */
+        public array $releaseCreatedSamples = [],
     ) {}
 
     public function withPermitOutcome(
@@ -201,6 +205,7 @@ final readonly class PipelineSnapshot
             safetySampleAgeSeconds: $this->safetySampleAgeSeconds,
             backlogProjectionEwmaPerMinute: $this->backlogProjectionEwmaPerMinute,
             databaseSoftBreachStreak: $this->databaseSoftBreachStreak,
+            releaseCreatedSamples: $this->releaseCreatedSamples,
         );
     }
 

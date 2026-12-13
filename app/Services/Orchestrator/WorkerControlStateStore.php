@@ -169,6 +169,7 @@ class WorkerControlStateStore
             'release_total' => $snapshot->releaseTotal,
             'release_created_total' => $snapshot->releaseCreatedTotal,
             'release_yield_per_minute' => $snapshot->releaseYieldPerMinute,
+            'release_created_samples' => $snapshot->releaseCreatedSamples,
             'database_deadlocks' => $snapshot->databaseDeadlocks,
             'database_current_waits' => $snapshot->databaseCurrentWaits,
             'database_row_lock_waits' => $snapshot->databaseRowLockWaits,

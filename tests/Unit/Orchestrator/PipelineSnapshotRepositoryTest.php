@@ -1604,40 +1604,118 @@ final class PipelineSnapshotRepositoryTest extends TestCase
             new PrometheusSafetySignalProvider,
             app(NzbBacklogCreationService::class),
         );
-        $method = new ReflectionMethod($repository, 'releaseYieldPerMinute');
+        $method = new ReflectionMethod($repository, 'releaseYield');
 
-        self::assertSame(3.0, $method->invoke($repository, 103, [
+        self::assertSame(3.0, $this->yieldOnly($method->invoke($repository, 103, [
             'schema_version' => 5,
             'release_created_total' => 100,
             'observed_at' => 1_000,
-        ], 1_060));
+        ], 1_060)));
 
         // Each of the three below is unmeasurable, not idle, and must report
         // null: a zero here is indistinguishable from a pipeline that genuinely
         // produced nothing, which is what let a stale sample reset recovery
         // progress on a healthy pipeline.
-        self::assertNull($method->invoke($repository, 99, [
+        self::assertNull($this->yieldOnly($method->invoke($repository, 99, [
             'schema_version' => 5,
             'release_created_total' => 100,
             'observed_at' => 1_000,
-        ], 1_060), 'A counter that moved backwards is a reset, not zero yield.');
-        self::assertNull($method->invoke($repository, 103, [
+        ], 1_060)), 'A counter that moved backwards is a reset, not zero yield.');
+        self::assertNull($this->yieldOnly($method->invoke($repository, 103, [
             'schema_version' => 4,
             'release_created_total' => 100,
             'observed_at' => 1_000,
-        ], 1_060), 'An older schema cannot be compared against.');
-        self::assertNull($method->invoke($repository, 103, [
+        ], 1_060)), 'An older schema cannot be compared against.');
+        self::assertNull($this->yieldOnly($method->invoke($repository, 103, [
             'schema_version' => 5,
             'release_created_total' => 100,
             'observed_at' => 800,
-        ], 1_060), 'A window beyond snapshot_max_age_seconds is stale, not zero.');
+        ], 1_060)), 'A window beyond snapshot_max_age_seconds is stale, not zero.');
 
         // A measured zero is still zero.
-        self::assertSame(0.0, $method->invoke($repository, 100, [
+        self::assertSame(0.0, $this->yieldOnly($method->invoke($repository, 100, [
             'schema_version' => 5,
             'release_created_total' => 100,
             'observed_at' => 1_000,
-        ], 1_060));
+        ], 1_060)));
+    }
+
+    public function test_release_yield_is_measured_over_a_trailing_window_not_one_cycle(): void
+    {
+        config([
+            'nntmux.orchestrator.snapshot_max_age_seconds' => 180,
+            'nntmux.orchestrator.release_yield_window_seconds' => 600,
+        ]);
+        $repository = new PipelineSnapshotRepository(
+            new PrometheusSafetySignalProvider,
+            app(NzbBacklogCreationService::class),
+        );
+        $method = new ReflectionMethod($repository, 'releaseYield');
+
+        // Live shape: 10 releases in one batch, then 20 s cycles with none.
+        // A one-cycle delta reads 0 here; the 10 min window does not.
+        $previous = ['schema_version' => 5, 'release_created_total' => 100, 'observed_at' => 1_000, 'release_created_samples' => []];
+        $yields = [];
+        $total = 100;
+        for ($now = 1_020; $now <= 1_800; $now += 20) {
+            if ($now === 1_100) {
+                $total += 10;
+            }
+            [$yield, $ring] = $method->invoke($repository, $total, $previous, $now);
+            $yields[$now] = $yield;
+            $previous = [
+                'schema_version' => 5,
+                'release_created_total' => $total,
+                'observed_at' => $now,
+                'release_created_samples' => $ring,
+            ];
+            self::assertLessThanOrEqual(256, count($ring));
+        }
+
+        self::assertSame(0.0, $yields[1_020]);
+        // 10 releases over the 600 s window: 1/min, not 0 one cycle later.
+        self::assertSame(1.0, $yields[1_640]);
+        self::assertGreaterThan(0.0, $yields[1_120]);
+        // Once the batch leaves the window the yield returns to 0.
+        self::assertSame(0.0, $yields[1_720]);
+        // Anchor plus samples newer than the window, never the whole history.
+        self::assertLessThanOrEqual(32, count($previous['release_created_samples']));
+    }
+
+    public function test_release_yield_ring_resets_on_stale_reset_or_untrusted_samples(): void
+    {
+        config(['nntmux.orchestrator.snapshot_max_age_seconds' => 180]);
+        $repository = new PipelineSnapshotRepository(
+            new PrometheusSafetySignalProvider,
+            app(NzbBacklogCreationService::class),
+        );
+        $method = new ReflectionMethod($repository, 'releaseYield');
+
+        [$yield, $ring] = $method->invoke($repository, 90, [
+            'schema_version' => 5,
+            'release_created_total' => 100,
+            'observed_at' => 1_000,
+            'release_created_samples' => [[900, 50], [1_000, 100]],
+        ], 1_020);
+        self::assertNull($yield);
+        self::assertSame([[1_020, 90]], $ring);
+
+        // A stored sample newer than the previous observation or with a
+        // higher count is not trusted; the window falls back to one cycle.
+        [$yield, $ring] = $method->invoke($repository, 106, [
+            'schema_version' => 5,
+            'release_created_total' => 100,
+            'observed_at' => 1_000,
+            'release_created_samples' => [[900, 500], [1_000, 100]],
+        ], 1_060);
+        self::assertSame(6.0, $yield);
+        self::assertSame([[1_000, 100], [1_060, 106]], $ring);
+    }
+
+    /** @param array{0: ?float, 1: list<array{0: int, 1: int}>} $result */
+    private function yieldOnly(array $result): ?float
+    {
+        return $result[0];
     }
 
     public function test_backfill_candidates_are_bounded_to_fresh_current_valid_ranges(): void

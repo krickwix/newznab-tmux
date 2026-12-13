@@ -122,6 +122,7 @@ final class WorkerControlStateStoreTest extends TestCase
             releaseYieldPerMinute: 1.5,
             releaseCreatedTotal: 67,
             databaseSoftBreachStreak: 1,
+            releaseCreatedSamples: [[1, 60], [7, 67]],
         ));
 
         self::assertSame([
@@ -139,6 +140,7 @@ final class WorkerControlStateStoreTest extends TestCase
             'release_total' => 66,
             'release_created_total' => 67,
             'release_yield_per_minute' => 1.5,
+            'release_created_samples' => [[1, 60], [7, 67]],
             'database_deadlocks' => 6,
             'database_current_waits' => 3,
             'database_row_lock_waits' => 81,
