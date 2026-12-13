@@ -51,7 +51,7 @@ final readonly class BacklogGrowthWindow
             $growth[$stage] = 0.0;
             if ($anchorIndex !== null && isset($ring[$anchorIndex][1][$stage])) {
                 [$at, $anchorLevels] = $ring[$anchorIndex];
-                $growth[$stage] = ($level - $anchorLevels[$stage]) * 60 / ($now - $at);
+                $growth[$stage] = (float) (($level - $anchorLevels[$stage]) * 60 / ($now - $at));
             }
         }
 
