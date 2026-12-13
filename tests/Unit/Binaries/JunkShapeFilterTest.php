@@ -176,7 +176,7 @@ class JunkShapeFilterTest extends TestCase
         self::assertSame(['shadow' => 0, 'enforce' => 6], $snapshot['groups']['alt.binaries.boneless'], 'legacy poster_slot series unchanged');
         self::assertSame(['shadow' => 10, 'enforce' => 0], $snapshot['rules']['rotating_slot']['alt.binaries.boneless']);
         self::assertSame(['shadow' => 11, 'enforce' => 0], $snapshot['rules']['sha1_subject']['alt.binaries.boneless']);
-        self::assertSame(['poster_slot', 'sha1_subject', 'rotating_slot'], array_keys($snapshot['rules']));
+        self::assertSame(['poster_slot', 'sha1_subject', 'rotating_slot', 'invalid_poster_bigset'], array_keys($snapshot['rules']));
         self::assertFalse($telemetry->record('alt.binaries.boneless', 'shadow', 1, 'made_up_rule'), 'rule label is bounded');
 
         self::assertCount(1, $logged);

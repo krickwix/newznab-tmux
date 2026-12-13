@@ -54,6 +54,12 @@ final class HeaderParser
     private JunkShapeDetector $junkShapeDetector;
 
     /**
+     * Own mode for the invalid_poster_bigset rule (new in it7), so it can
+     * shadow while sha1_subject and rotating_slot enforce.
+     */
+    private string $junkInvalidPosterMode;
+
+    /**
      * Groups where enforce really drops (lower-case names, as keys). In every
      * other group enforce behaves as shadow: count and log, keep the article.
      *
@@ -66,6 +72,7 @@ final class HeaderParser
     /**
      * @param  list<string>|null  $junkFilterEnforceGroups  null = config('nntmux.ingest_junk_filter_enforce_groups')
      * @param  string|null  $junkShapesMode  null = config('nntmux.ingest_junk_filter_shapes_mode')
+     * @param  string|null  $junkInvalidPosterMode  null = config('nntmux.ingest_junk_filter_invalid_poster_mode')
      */
     public function __construct(
         ?BlacklistService $blacklistService = null,
@@ -76,15 +83,18 @@ final class HeaderParser
         ?IngestJunkFilterTelemetry $junkTelemetry = null,
         ?string $junkShapesMode = null,
         ?JunkShapeDetector $junkShapeDetector = null,
+        ?string $junkInvalidPosterMode = null,
     ) {
         $this->blacklistService = $blacklistService ?? new BlacklistService;
         $this->obfuscatedSubjectNormalizer = $obfuscatedSubjectNormalizer ?? new ObfuscatedSubjectNormalizer;
 
         $this->junkFilterMode = self::normalizeMode($junkFilterMode ?? self::configValue('nntmux.ingest_junk_filter_mode', self::JUNK_FILTER_SHADOW));
         $this->junkShapesMode = self::normalizeMode($junkShapesMode ?? self::configValue('nntmux.ingest_junk_filter_shapes_mode', self::JUNK_FILTER_SHADOW));
+        $this->junkInvalidPosterMode = self::normalizeMode($junkInvalidPosterMode ?? self::configValue('nntmux.ingest_junk_filter_invalid_poster_mode', self::JUNK_FILTER_SHADOW));
         $this->junkShapeDetector = $junkShapeDetector ?? new JunkShapeDetector(
             (int) self::configValue('nntmux.ingest_junk_filter_shapes_min_names', 10),
             (float) self::configValue('nntmux.ingest_junk_filter_shapes_min_singleton_ratio', 0.9),
+            (int) self::configValue('nntmux.ingest_junk_filter_invalid_poster_min_parts', 100),
         );
         $this->junkDetector = new PerArticleObfuscationDetector(
             max(2, $junkFilterMinNames ?? (int) self::configValue('nntmux.ingest_junk_filter_min_names', 5))
@@ -114,6 +124,12 @@ final class HeaderParser
     public function junkShapesModeFor(string $groupName): string
     {
         return $this->effectiveMode($this->junkShapesMode, $groupName);
+    }
+
+    /** Same per-group degradation for the invalid_poster_bigset rule's own mode. */
+    public function junkInvalidPosterModeFor(string $groupName): string
+    {
+        return $this->effectiveMode($this->junkInvalidPosterMode, $groupName);
     }
 
     private function effectiveMode(string $mode, string $groupName): string
@@ -258,7 +274,9 @@ final class HeaderParser
         // Part repair fetches only missing articles: too few to judge, and
         // the purge still covers whatever slips through there.
         if (! $partRepair && $parsed !== []
-            && ($this->junkFilterMode !== self::JUNK_FILTER_OFF || $this->junkShapesMode !== self::JUNK_FILTER_OFF)) {
+            && ($this->junkFilterMode !== self::JUNK_FILTER_OFF
+                || $this->junkShapesMode !== self::JUNK_FILTER_OFF
+                || $this->junkInvalidPosterMode !== self::JUNK_FILTER_OFF)) {
             $parsed = $this->filterPerArticleObfuscation($parsed, $groupName);
         }
 
@@ -275,6 +293,7 @@ final class HeaderParser
             'junkFilterMode' => $this->junkFilterModeFor($groupName),
             'junkShapesFiltered' => $this->junkShapesFiltered,
             'junkShapesMode' => $this->junkShapesModeFor($groupName),
+            'junkInvalidPosterMode' => $this->junkInvalidPosterModeFor($groupName),
             'junkFilteredByRule' => $this->junkFilteredByRule,
         ];
     }
@@ -287,7 +306,9 @@ final class HeaderParser
      *
      * Rule poster_slot (PerArticleObfuscationDetector) follows
      * ingest_junk_filter_mode; the JunkShapeDetector rules follow their own
-     * ingest_junk_filter_shapes_mode and only see what poster_slot left.
+     * ingest_junk_filter_shapes_mode and only see what poster_slot left;
+     * invalid_poster_bigset follows ingest_junk_filter_invalid_poster_mode and
+     * only sees what both left.
      *
      * @param  list<array{header: array<string, mixed>, repaired: bool}>  $parsed
      * @return list<array{header: array<string, mixed>, repaired: bool}>
@@ -322,30 +343,40 @@ final class HeaderParser
             }
         }
 
-        if ($this->junkShapesMode !== self::JUNK_FILTER_OFF) {
-            $shapes = $this->junkShapeDetector->detect($headers, $primary['flagged']);
-            $this->junkShapesFiltered = \count($shapes['flagged']);
-            if ($this->junkShapesFiltered > 0) {
-                $mode = $this->junkShapesModeFor($groupName);
-                $enforce = $mode === self::JUNK_FILTER_ENFORCE;
-                $byRule = array_count_values($shapes['flagged']);
-                ksort($byRule);
-                foreach ($byRule as $rule => $count) {
-                    $this->junkFilteredByRule[$rule] = $count;
-                    $this->junkTelemetry->record($telemetryGroup, $mode, $count, $rule);
-                }
-                Log::info('ingest junk shape filter', [
-                    'mode' => $mode,
-                    'group' => $groupName,
-                    'articles' => \count($parsed),
-                    $enforce ? 'dropped' : 'would_drop' => $this->junkShapesFiltered,
-                    'rules' => $byRule,
-                    'keys' => \count($shapes['groups']),
-                    'top' => \array_slice($shapes['groups'], 0, 3, true),
-                ]);
-                if ($enforce) {
-                    $drop += array_fill_keys(array_keys($shapes['flagged']), true);
-                }
+        $skip = $primary['flagged'];
+        $ruleSets = [
+            [$this->junkShapesMode, $this->junkShapesModeFor($groupName), [JunkShapeDetector::RULE_SHA1_SUBJECT, JunkShapeDetector::RULE_ROTATING_SLOT]],
+            [$this->junkInvalidPosterMode, $this->junkInvalidPosterModeFor($groupName), [JunkShapeDetector::RULE_INVALID_POSTER_BIGSET]],
+        ];
+        foreach ($ruleSets as [$configuredMode, $mode, $rules]) {
+            if ($configuredMode === self::JUNK_FILTER_OFF) {
+                continue;
+            }
+            $shapes = $this->junkShapeDetector->detect($headers, $skip, $rules);
+            $flagged = \count($shapes['flagged']);
+            if ($flagged === 0) {
+                continue;
+            }
+            $this->junkShapesFiltered += $flagged;
+            $skip += array_fill_keys(array_keys($shapes['flagged']), true);
+            $enforce = $mode === self::JUNK_FILTER_ENFORCE;
+            $byRule = array_count_values($shapes['flagged']);
+            ksort($byRule);
+            foreach ($byRule as $rule => $count) {
+                $this->junkFilteredByRule[$rule] = $count;
+                $this->junkTelemetry->record($telemetryGroup, $mode, $count, $rule);
+            }
+            Log::info('ingest junk shape filter', [
+                'mode' => $mode,
+                'group' => $groupName,
+                'articles' => \count($parsed),
+                $enforce ? 'dropped' : 'would_drop' => $flagged,
+                'rules' => $byRule,
+                'keys' => \count($shapes['groups']),
+                'top' => \array_slice($shapes['groups'], 0, 3, true),
+            ]);
+            if ($enforce) {
+                $drop += array_fill_keys(array_keys($shapes['flagged']), true);
             }
         }
 
@@ -395,7 +426,8 @@ final class HeaderParser
     }
 
     /**
-     * Articles the shape rules (sha1_subject, rotating_slot) flagged in the
+     * Articles the shape rules (sha1_subject, rotating_slot,
+     * invalid_poster_bigset) flagged in the
      * last batch, in either mode; not included in getJunkFilteredCount().
      */
     public function getJunkShapesFilteredCount(): int

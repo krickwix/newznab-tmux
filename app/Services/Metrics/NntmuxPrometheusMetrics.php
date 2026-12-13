@@ -1411,7 +1411,7 @@ class NntmuxPrometheusMetrics
             '# HELP nntmux_ingest_junk_filter_telemetry_available Whether the resettable Redis-backed ingest junk-filter counters were readable.',
             '# TYPE nntmux_ingest_junk_filter_telemetry_available gauge',
             $this->metric('nntmux_ingest_junk_filter_telemetry_available', $snapshot['available'] ? 1 : 0),
-            '# HELP nntmux_ingest_junk_filtered_total Articles the per-article junk filter flagged and kept (mode=shadow) or dropped (mode=enforce), by enforce-allowlisted group or "other" and by rule (poster_slot, sha1_subject, rotating_slot), since the Redis telemetry cache was created.',
+            '# HELP nntmux_ingest_junk_filtered_total Articles the per-article junk filter flagged and kept (mode=shadow) or dropped (mode=enforce), by enforce-allowlisted group or "other" and by rule (poster_slot, sha1_subject, rotating_slot, invalid_poster_bigset), since the Redis telemetry cache was created.',
             '# TYPE nntmux_ingest_junk_filtered_total counter',
         ];
         if (! $snapshot['available']) {
