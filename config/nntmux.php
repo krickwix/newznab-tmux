@@ -433,9 +433,34 @@ return [
         // New InnoDB deadlocks since the previous sample that count as a hard
         // breach. 1 keeps the historical any-deadlock behaviour.
         'database_deadlock_hard_count' => min(1000, max(1, (int) env('NNTMUX_ORCHESTRATOR_DB_DEADLOCK_HARD_COUNT', 1))),
+        // Consecutive snapshots a deadlock-delta or row-lock-burst breach must
+        // hold before it publishes fail_safe (it blocks backfill admission at
+        // once either way). Current-wait and row-lock rate breaches, and the
+        // memory/CPU/storage gates, stay immediate. 1 = previous behaviour.
+        // Trailing window nntmux_orchestrator_release_yield_per_minute is
+        // measured over. Releases land in batches, so a one-cycle delta read
+        // 0 on most samples.
+        'release_yield_window_seconds' => min(3600, max(60, (int) filter_var(env('NNTMUX_ORCHESTRATOR_RELEASE_YIELD_WINDOW_SECONDS'), FILTER_VALIDATE_INT, ['options' => ['default' => 600]]))),
+        'database_soft_breach_consecutive' => min(10, max(1, (int) filter_var(env('NNTMUX_ORCHESTRATOR_DB_SOFT_BREACH_CONSECUTIVE'), FILTER_VALIDATE_INT, ['options' => ['default' => 2]]))),
         'database_current_wait_hard_seconds' => min(300, max(15, (int) env('NNTMUX_ORCHESTRATOR_DB_CURRENT_WAIT_HARD_SECONDS', 30))),
         'database_profile_stable_seconds' => min(600, max(30, (int) env('NNTMUX_ORCHESTRATOR_DB_PROFILE_STABLE_SECONDS', 120))),
+        // Form of the snapshot's oldest_binary_age term: 'walk' (ordered range
+        // walk, ~3 ms) or 'legacy' (v317 single-pass MIN join, ~2 s). Blank or
+        // anything else means walk. legacy is the no-image rollback.
+        'oldest_binary_age_mode' => strtolower(trim((string) env('NNTMUX_ORCHESTRATOR_OLDEST_BINARY_AGE_MODE', 'walk'))) === 'legacy' ? 'legacy' : 'walk',
         'pressure_projection_horizon_minutes' => max(1, (int) env('NNTMUX_ORCHESTRATOR_PRESSURE_HORIZON_MINUTES', 120)),
+        // The adaptive binaries timer projects backlog growth with a SLOW
+        // per-cycle EWMA kept beside the fast (alpha 0.3) one, over its own
+        // horizon. The fast EWMA has a ~1 min time constant: a single binaries
+        // or backfill run's insert burst x 120 min projected a breach on 46% of
+        // fill cycles and held header ingest at the guard timer (replay of 6 h
+        // of live decisions: mean planned sleep 95 s; alpha 0.05 over 60 min:
+        // 45 s; over 30 min: 32 s). Only the header timer reads these two keys;
+        // backfill admission (PipelinePressureClassifier) keeps the fast EWMA
+        // and pressure_projection_horizon_minutes. alpha 0.3 + horizon 120
+        // restores the previous behaviour exactly.
+        'projection_ewma_alpha' => min(1.0, max(0.001, (float) filter_var(env('NNTMUX_ORCHESTRATOR_PROJECTION_EWMA_ALPHA'), FILTER_VALIDATE_FLOAT, ['options' => ['default' => 0.05]]))),
+        'adaptive_projection_horizon_minutes' => min(1440, max(1, (int) filter_var(env('NNTMUX_ORCHESTRATOR_ADAPTIVE_PROJECTION_HORIZON_MINUTES'), FILTER_VALIDATE_INT, ['options' => ['default' => 60]]))),
         'body_recovery_source_regex_ids' => array_values(array_map(
             'intval',
             array_filter(array_map('trim', explode(',', (string) env('NNTMUX_ORCHESTRATOR_BODY_RECOVERY_SOURCE_REGEX_IDS', '-20'))), static fn (string $value): bool => $value !== '')

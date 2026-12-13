@@ -122,11 +122,30 @@ final class AdaptiveWorkerControlPlanner
         );
     }
 
+    /**
+     * Level plus projected growth, as a fraction of the stage's watermark.
+     *
+     * The growth is the slow projection EWMA, not the fast one: the fast
+     * EWMA's ~1 min time constant turned each binaries or backfill run's own
+     * insert burst into a projected breach and held header ingest at the
+     * guard timer on 46% of fill cycles (a self-induced oscillation). The
+     * level term is unchanged, so a backlog actually near its watermark
+     * still reaches every tier; the hard gates (fail_safe on memory, storage,
+     * database waits) are not computed here and are untouched.
+     */
     private function pressure(string $stage, int $backlog, PipelineSnapshot $snapshot): float
     {
         $limit = max(1, (int) config('nntmux.orchestrator.high_watermarks.'.$stage, PHP_INT_MAX));
-        $growth = max(0.0, (float) ($snapshot->backlogEwmaPerMinute[$stage] ?? 0.0));
-        $horizon = max(1, (int) config('nntmux.orchestrator.pressure_projection_horizon_minutes', 120));
+        $growth = max(0.0, (float) ($snapshot->backlogProjectionEwmaPerMinute[$stage]
+            ?? $snapshot->backlogEwmaPerMinute[$stage]
+            ?? 0.0));
+        if (! is_finite($growth)) {
+            return 1.0;
+        }
+        $horizon = max(1, (int) config(
+            'nntmux.orchestrator.adaptive_projection_horizon_minutes',
+            config('nntmux.orchestrator.pressure_projection_horizon_minutes', 120),
+        ));
 
         return max(0.0, ($backlog + ($growth * $horizon)) / $limit);
     }

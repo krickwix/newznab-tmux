@@ -23,10 +23,11 @@ class PipelineSnapshotRepository
     private const string BACKFILL_TV_COMPLETE_SERIES_PATTERN = '(^|[^[:alnum:]])komplett[ ._-]+abenteuerserie[ ._-]+(19|20)[0-9]{2}([^[:alnum:]]|$).*(avi|mkv|mp4|mpeg|xvid|divx|h\\.?26[45])([^[:alnum:]]|$)';
 
     /**
-     * The `sb` derived table of capture()'s pipeline statement, hoisted so the
-     * equivalence test can run it beside the join form it replaced.
+     * The `sb` derived table of capture()'s pipeline statement, up to its
+     * `oba` term, hoisted so the equivalence test can run it beside the join
+     * form it replaced. See schedulableBinariesSql() for the oba term.
      */
-    private const string SCHEDULABLE_BINARIES_SQL = '(SELECT GREATEST(0, CAST(ab.pending AS SIGNED) - CAST(xb.pending AS SIGNED)) AS schedulable_binaries_backlog,
+    private const string SCHEDULABLE_BINARIES_HEAD_SQL = '(SELECT GREATEST(0, CAST(ab.pending AS SIGNED) - CAST(xb.pending AS SIGNED)) AS schedulable_binaries_backlog,
                     GREATEST(0, CAST(ab.parts AS SIGNED) - CAST(xb.parts AS SIGNED)) AS schedulable_parts_backlog,
                     ab.pending AS binaries_backlog,
                     oba.oldest_binary_age
@@ -50,13 +51,47 @@ class PipelineSnapshotRepository
                                     WHERE g.id IS NULL) og
                             INNER JOIN collections c ON c.groups_id = og.groups_id
                             INNER JOIN binaries b ON b.collections_id = c.id
-                            WHERE c.filecheck IN (0, 1, 2, 15, 16) AND b.partcheck = 0) AS x) AS xb
-                CROSS JOIN (SELECT COALESCE(TIMESTAMPDIFF(SECOND, MIN(c.dateadded), NOW()), 0) AS oldest_binary_age
+                            WHERE c.filecheck IN (0, 1, 2, 15, 16) AND b.partcheck = 0) AS x) AS xb';
+
+    /**
+     * oldest_binary_age, walk form (default): one range walk of
+     * ix_collection_dateadded stopping at the first schedulable collection
+     * with a pending binary. See the comment in captureSnapshot().
+     */
+    private const string OLDEST_BINARY_AGE_WALK_SQL = ' CROSS JOIN (SELECT COALESCE(TIMESTAMPDIFF(SECOND, (SELECT c.dateadded
+                        FROM collections c FORCE INDEX (ix_collection_dateadded)
+                        INNER JOIN usenet_groups g ON g.id = c.groups_id
+                        WHERE c.dateadded IS NOT NULL AND c.filecheck IN (0, 1, 2, 15, 16)
+                          AND (g.active = 1 OR g.backfill = 1)
+                          AND (SELECT b.id FROM binaries b WHERE b.collections_id = c.id AND b.partcheck = 0 LIMIT 1) IS NOT NULL
+                        ORDER BY c.dateadded LIMIT 1), NOW()), 0) AS oldest_binary_age) AS oba) AS sb';
+
+    /**
+     * oldest_binary_age, legacy form: the single-pass MIN over
+     * binaries -> collections -> usenet_groups shipped after the 2026-11-29
+     * incident (v317). Kept byte-for-byte as the env rollback target.
+     */
+    private const string OLDEST_BINARY_AGE_LEGACY_SQL = ' CROSS JOIN (SELECT COALESCE(TIMESTAMPDIFF(SECOND, MIN(c.dateadded), NOW()), 0) AS oldest_binary_age
                         FROM binaries b
                         INNER JOIN collections c ON c.id = b.collections_id
                         INNER JOIN usenet_groups g ON g.id = c.groups_id
                         WHERE b.partcheck = 0 AND c.filecheck IN (0, 1, 2, 15, 16)
                           AND (g.active = 1 OR g.backfill = 1)) AS oba) AS sb';
+
+    /**
+     * The full `sb` derived table for the configured oldest_binary_age mode:
+     * NNTMUX_ORCHESTRATOR_OLDEST_BINARY_AGE_MODE=walk (default) or legacy.
+     * Anything else is walk, so a typo cannot silently select a form nobody
+     * asked for; legacy is the no-image rollback.
+     */
+    public static function schedulableBinariesSql(?string $mode = null): string
+    {
+        $mode ??= (string) config('nntmux.orchestrator.oldest_binary_age_mode', 'walk');
+
+        return self::SCHEDULABLE_BINARIES_HEAD_SQL.(strtolower(trim($mode)) === 'legacy'
+            ? self::OLDEST_BINARY_AGE_LEGACY_SQL
+            : self::OLDEST_BINARY_AGE_WALK_SQL);
+    }
 
     private readonly BackfillTargetSelector $targets;
 
@@ -261,55 +296,47 @@ class PipelineSnapshotRepository
         //   while the orphan set is empty, which it is today. Folding it into
         //   the inactive-group branch as a LEFT JOIN instead made that branch
         //   drive from collections and cost 0.59 s against 0.22 s.
-        // - oldest_binary_age is deliberately the slow form: one pass over
-        //   binaries -> collections -> usenet_groups taking MIN(c.dateadded).
-        //   6.0-7.1 s at the incident's cardinality, against 0.04 s for the
-        //   ordered probes it replaces. That is the right trade here, and the
-        //   reason is the 2026-11-29 incident: the probe form wedged this
-        //   statement for 3,801 s, the orchestrator sat in capture() holding
-        //   the leader lock while its own lease expired, and every lane fell
-        //   back to its timer.
+        // - oldest_binary_age has two forms, chosen by
+        //   NNTMUX_ORCHESTRATOR_OLDEST_BINARY_AGE_MODE (schedulableBinariesSql()).
         //
-        //   Why not a narrower fix. The incident has no established
-        //   mechanism, and that is the honest state rather than a gap waiting
-        //   to be filled. No plan exists for the hung statement: the slow log
-        //   was off, performance_schema statement history is off, and the
-        //   on-disk slow log's last entry predates the incident by twelve
-        //   hours with a 7.11 s maximum.
+        //   History. On 2026-11-29 an ordered-probe form of this term -- a
+        //   per-(group, filecheck) lattice of EXISTS probes walking each
+        //   partition in dateadded order -- wedged this statement for 3,801 s.
+        //   The orchestrator sat in capture() holding the leader lock while its
+        //   lease expired and every lane fell back to its timer. No plan was
+        //   captured (slow log and statement history were off) and the
+        //   mechanism is still unknown: both explanations offered (a semi-join
+        //   materialization flip on the EXISTS; an unbounded per-partition
+        //   walk) were refuted or never reproduced. `legacy`, the single-pass
+        //   MIN(c.dateadded) over binaries -> collections -> usenet_groups, was
+        //   chosen then because its cost is linear in the pending set with no
+        //   semi-join and no per-partition walk for the optimizer to get wrong:
+        //   predictable beat fast while the lease was what was at risk.
         //
-        //   Two explanations were offered and both are dead. database's was a
-        //   semi-join materialization flip on the probe's EXISTS; they
-        //   retracted it themselves after finding their reproduction used
-        //   literal constants (groups_id = 111240 AND filecheck = 0) while
-        //   the deployed statement always correlates (groups_id = g.id AND
-        //   filecheck = f.stage). Materialization is reachable only in the
-        //   constant form -- the correlated reference prevents the
-        //   decorrelation it needs -- so EXPLAIN on the shipped shape returns
-        //   FirstMatch at every cardinality tested, including 1,272,999
-        //   pending binaries, above the incident's 1.19M. Mine was walk
-        //   distance, the probe walking a (group, filecheck) partition in
-        //   dateadded order until it finds a pending binary; never
-        //   reproduced, and the probe measures 0.043 s at above-incident
-        //   cardinality.
+        //   Why `walk` (the default) is acceptable now:
+        //   * the statement is bounded. capture() runs this whole statement
+        //     inside withStatementTimeout(), so a runaway plan hits the session
+        //     max_statement_time (20 s), skips one cycle and cannot hold the
+        //     lease. That bound did not exist on 2026-11-29 (#98 added it).
+        //   * measured on live 2026-12-13: legacy 2.087 s (ALL scan of 796k
+        //     binaries, ~63% of the snapshot) against walk 3.1 ms, returning the
+        //     identical dateadded. EXPLAIN: range on ix_collection_dateadded,
+        //     eq_ref usenet_groups, dependent ref probe on
+        //     ux_collection_id_filenumber.
+        //   * neither suspect construct is present. One range scan of one
+        //     index, pinned by FORCE INDEX -- no partition lattice. A scalar
+        //     `(SELECT b.id ... LIMIT 1) IS NOT NULL`, not EXISTS, so there is
+        //     no semi-join to materialize (the EXISTS spelling of this walk IS
+        //     materialized and took 1.81 s).
+        //   * worst case -- no older collection holds a pending binary -- is
+        //     one group eq_ref and one binaries index probe per older
+        //     collection: the same linear bound as legacy (~594k rows).
+        //   `dateadded IS NOT NULL` is required: ascending order puts NULLs
+        //   first, and MIN() skipped them.
         //
-        //   So the construct is gone not because we know what it did, but
-        //   because its cost was not bounded by anything either reviewer
-        //   could characterise, and nothing in the configuration would have
-        //   captured the plan if it had been. Do not go looking for a
-        //   materialization flip here: you will find FirstMatch every time
-        //   and conclude this revert was unnecessary.
-        //
-        //   This form has neither property. It is linear in the pending set,
-        //   with no per-partition walk and no semi-join for the optimizer to
-        //   choose a strategy for, so its cost is predictable and sits inside
-        //   the statement timeout with room. When the thing at risk is the
-        //   orchestrator's lease, predictable beats fast.
-        //
-        //   Neither of us can reproduce the hang: pending binaries were
-        //   1.19M at 10:26 and peaked at 1.46M, against the 607,718 live now,
-        //   and that cardinality is the input to the cost decision. So this is
-        //   not a fix verified against the failure; it is the removal of the
-        //   construct both candidate explanations need.
+        //   Rollback without an image: set
+        //   NNTMUX_ORCHESTRATOR_OLDEST_BINARY_AGE_MODE=legacy on
+        //   nntmux-worker-orchestrator and restart it.
         // - the exact same pending-binary count also feeds binaries_backlog,
         //   which used to issue its own COUNT(*) (0.24 s) over the same rows.
         //
@@ -340,7 +367,7 @@ class PipelineSnapshotRepository
             nz.oldest_nzb_age,
             NOT EXISTS(SELECT 1 FROM usenet_groups g LEFT JOIN short_groups s ON s.name = g.name
                 WHERE g.active = 1'.$pausedClause.' AND (s.name IS NULL OR CAST(s.last_record AS SIGNED) - CAST(g.last_record AS SIGNED) > '.$this->currentGroupMaxLag().')) AS current_groups
-            FROM '.self::SCHEDULABLE_BINARIES_SQL.'
+            FROM '.self::schedulableBinariesSql().'
             CROSS JOIN (SELECT COALESCE(SUM(c.filecheck IN (0, 1, 2, 15, 16)), 0) AS schedulable_collections_backlog,
                     COALESCE(SUM(c.filecheck = 3), 0) AS ready_collections,
                     COALESCE(TIMESTAMPDIFF(SECOND, MIN(CASE WHEN c.filecheck IN (0, 1, 2, 15, 16) THEN c.dateadded END), NOW()), 0) AS oldest_collection_age,
@@ -449,7 +476,7 @@ class PipelineSnapshotRepository
             $ages['nzbs'] = 0;
         }
         $now = time();
-        [$rates, $ewma] = $this->rates($backlogs, $previous);
+        [$rates, $ewma, $projectionEwma] = $this->rates($backlogs, $previous);
         $physicalCapacityHigh = $this->physicalCapacityHigh(
             $physicalParts,
             $binariesBacklog,
@@ -471,9 +498,9 @@ class PipelineSnapshotRepository
         $releaseCreatedTotal = $workerTelemetry['available']
             ? (int) ($workerTelemetry['workers']['releases']['items']['release']['created'] ?? 0)
             : (int) ($previous['release_created_total'] ?? 0);
-        $releaseYield = $workerTelemetry['available']
-            ? $this->releaseYieldPerMinute($releaseCreatedTotal, $previous, $now)
-            : null;
+        [$releaseYield, $releaseCreatedSamples] = $workerTelemetry['available']
+            ? $this->releaseYield($releaseCreatedTotal, $previous, $now)
+            : [null, []];
         $deadlocks = isset($status['Innodb_deadlocks']) ? (int) $status['Innodb_deadlocks'] : null;
         $waits = isset($status['Innodb_row_lock_current_waits']) ? (int) $status['Innodb_row_lock_current_waits'] : null;
         $rowLockWaits = isset($status['Innodb_row_lock_waits']) ? (int) $status['Innodb_row_lock_waits'] : null;
@@ -539,6 +566,7 @@ class PipelineSnapshotRepository
             databaseRowLockAdmissionBlocked: $database['database_row_lock_admission_blocked'],
             databaseRowLockHardBreachAt: $database['database_row_lock_hard_breach_at'],
             databaseCurrentWaitStartedAt: $database['database_current_wait_started_at'],
+            databaseSoftBreachStreak: $database['database_soft_breach_streak'],
             databaseAdmissionSafe: $databaseAdmissionSafe,
             schedulablePartsBacklog: $schedulableParts,
             schedulableBinariesBacklog: $schedulableBinaries,
@@ -551,6 +579,8 @@ class PipelineSnapshotRepository
             profileOverride: $profileOverride,
             safetySampleSource: $signals['sample_source'] ?? 'live',
             safetySampleAgeSeconds: $signals['sample_age_seconds'] ?? 0,
+            backlogProjectionEwmaPerMinute: $projectionEwma,
+            releaseCreatedSamples: $releaseCreatedSamples,
         );
     }
 
@@ -566,7 +596,8 @@ class PipelineSnapshotRepository
      *     database_row_lock_admission_blocked: bool,
      *     database_row_lock_hard_breach_at: int,
      *     database_current_wait_started_at: int,
-     *     database_admission_safe: bool
+     *     database_admission_safe: bool,
+     *     database_soft_breach_streak: int
      * }
      */
     private function databaseContentionTelemetry(
@@ -585,6 +616,7 @@ class PipelineSnapshotRepository
         $instantHardRate = $this->boundedFloatConfig('database_row_lock_instant_hard_rate', 30.0, $hardRate, 10_000.0);
         $hardCooldownSeconds = $this->boundedIntConfig('database_row_lock_hard_cooldown_seconds', 600, 60, 86_400);
         $deadlockHardCount = $this->boundedIntConfig('database_deadlock_hard_count', 1, 1, 1_000);
+        $softBreachConsecutive = $this->boundedIntConfig('database_soft_breach_consecutive', 2, 1, 10);
         $currentWaitHardSeconds = $this->boundedIntConfig('database_current_wait_hard_seconds', 30, 5, 300);
         $profileStableSeconds = $this->boundedIntConfig('database_profile_stable_seconds', 120, 60, $windowSeconds);
         $snapshotMaxAgeSeconds = $this->boundedIntConfig('snapshot_max_age_seconds', 180, 60, 600);
@@ -601,6 +633,7 @@ class PipelineSnapshotRepository
                 'database_row_lock_hard_breach_at' => $now,
                 'database_current_wait_started_at' => $currentWaits !== null && $currentWaits > 0 ? $now : 0,
                 'database_admission_safe' => false,
+                'database_soft_breach_streak' => 0,
             ];
         }
 
@@ -623,6 +656,7 @@ class PipelineSnapshotRepository
                 'database_row_lock_hard_breach_at' => 0,
                 'database_current_wait_started_at' => $currentWaits > 0 ? $now : 0,
                 'database_admission_safe' => false,
+                'database_soft_breach_streak' => 0,
             ];
         }
 
@@ -657,12 +691,26 @@ class PipelineSnapshotRepository
         $burst = $delta >= $burstWaits && $elapsed <= $burstSeconds;
         $instantHard = $instantRate >= $instantHardRate;
         $windowHard = $windowComplete && $windowRate >= $hardRate;
-        $hardBreach = $deadlockDelta || $persistentCurrentWait || $burst || $instantHard || $windowHard;
-        $hardBreachAt = $hardBreach ? $now : max(0, (int) ($previous['database_row_lock_hard_breach_at'] ?? 0));
+        // Deadlock-delta and burst triggers are single-sample counter deltas.
+        // Alone they flipped the fleet into fail_safe for one ~20 s
+        // generation at a time (74 of 1,047 cycles on 2026-12-13, 33 of them
+        // with no rate breach at all), and every lane that read that
+        // generation kept its 300 s / 1800 s fail-safe timer. They now have
+        // to hold for N consecutive snapshots before fail_safe is published.
+        // A sustained current wait and the instant / window row-lock rates
+        // stay immediate, as do the memory, CPU and storage gates, which are
+        // not computed here. An unconfirmed soft breach still blocks backfill
+        // admission and starts the admission cooldown exactly as before; only
+        // the fail_safe publication waits.
+        $softBreach = $deadlockDelta || $burst;
+        $softBreachStreak = $softBreach ? max(0, (int) ($previous['database_soft_breach_streak'] ?? 0)) + 1 : 0;
+        $immediateBreach = $persistentCurrentWait || $instantHard || $windowHard;
+        $hardBreach = $immediateBreach || ($softBreach && $softBreachStreak >= $softBreachConsecutive);
+        $hardBreachAt = $hardBreach || $softBreach ? $now : max(0, (int) ($previous['database_row_lock_hard_breach_at'] ?? 0));
         $cooldownActive = $hardBreachAt > 0 && $now - $hardBreachAt < $hardCooldownSeconds;
 
         $admissionBlocked = (bool) ($previous['database_row_lock_admission_blocked'] ?? true);
-        if ($instantRate >= $blockRate || $currentWaits > 0 || $hardBreach || $cooldownActive) {
+        if ($instantRate >= $blockRate || $currentWaits > 0 || $hardBreach || $softBreach || $cooldownActive) {
             $admissionBlocked = true;
         } elseif ($windowComplete) {
             if ($windowRate >= $blockRate) {
@@ -695,6 +743,7 @@ class PipelineSnapshotRepository
             'database_row_lock_hard_breach_at' => $hardBreachAt,
             'database_current_wait_started_at' => $currentWaitStartedAt,
             'database_admission_safe' => $admissionSafe,
+            'database_soft_breach_streak' => $softBreachStreak,
         ];
     }
 
@@ -1804,12 +1853,14 @@ class PipelineSnapshotRepository
     /**
      * @param  array<string, int>  $now
      * @param  array<string, int|float>|null  $previous
-     * @return array{array<string, float>, array<string, float>}
+     * @return array{array<string, float>, array<string, float>, array<string, float>}
      */
     private function rates(array $now, ?array $previous): array
     {
         $rates = [];
         $ewma = [];
+        $projectionEwma = [];
+        $projectionAlpha = $this->boundedFloatConfig('projection_ewma_alpha', 0.05, 0.001, 1.0);
         $currentTime = time();
         $previousObservedAt = $previous === null ? 0 : (int) ($previous['observed_at'] ?? 0);
         $elapsed = $currentTime - $previousObservedAt;
@@ -1823,9 +1874,15 @@ class PipelineSnapshotRepository
             $rate = ! $previousCompatible ? 0.0 : ($value - (int) ($previous[$stage] ?? $value)) * 60 / $elapsed;
             $rates[$stage] = $rate;
             $ewma[$stage] = ! $previousCompatible ? 0.0 : 0.3 * $rate + 0.7 * (float) ($previous['ewma_'.$stage] ?? 0.0);
+            // Same rate, slower memory (alpha 0.05 is a ~20-cycle, ~6.5 min
+            // time constant). A previous snapshot written before this key
+            // existed seeds it at 0, exactly as the fast EWMA cold-starts.
+            $projectionEwma[$stage] = ! $previousCompatible
+                ? 0.0
+                : $projectionAlpha * $rate + (1.0 - $projectionAlpha) * (float) ($previous['projection_ewma_'.$stage] ?? 0.0);
         }
 
-        return [$rates, $ewma];
+        return [$rates, $ewma, $projectionEwma];
     }
 
     /**
@@ -1920,7 +1977,8 @@ class PipelineSnapshotRepository
     }
 
     /**
-     * Committed releases per minute, or null when it cannot be measured.
+     * Committed releases per minute over a trailing window, or null when it
+     * cannot be measured, plus the sample ring to persist.
      *
      * Returning 0.0 for an unusable window made a stale reading
      * indistinguishable from a genuinely idle pipeline: the controller loops
@@ -1928,10 +1986,20 @@ class PipelineSnapshotRepository
      * yield while releases were still landing, and recovery treated that as an
      * unproductive pipeline. Null means "no information".
      *
-     * @param  array<string, int|float>|null  $previous
+     * Releases land in batches, so a one-cycle (~20 s) delta read 0 on 57% of
+     * samples over 24 h while the smoothed rate was 5.3/min. The yield is now
+     * the counter delta from the newest sample at least
+     * release_yield_window_seconds old (default 600), or from the oldest one
+     * while the ring is still warming up. The ring only ever extends across
+     * fresh, monotonic, same-schema observations; anything else resets it to
+     * the current sample and reports null exactly as before.
+     *
+     * @param  array<string, mixed>|null  $previous
+     * @return array{0: ?float, 1: list<array{0: int, 1: int}>}
      */
-    private function releaseYieldPerMinute(int $releaseCreatedTotal, ?array $previous, int $now): ?float
+    private function releaseYield(int $releaseCreatedTotal, ?array $previous, int $now): array
     {
+        $current = [$now, $releaseCreatedTotal];
         $previousObservedAt = (int) ($previous['observed_at'] ?? 0);
         $previousTotal = (int) ($previous['release_created_total'] ?? $releaseCreatedTotal);
         $elapsed = $now - $previousObservedAt;
@@ -1942,9 +2010,46 @@ class PipelineSnapshotRepository
             // so the delta is meaningless rather than zero.
             || $releaseCreatedTotal < $previousTotal
         ) {
-            return null;
+            return [null, [$current]];
         }
 
-        return ($releaseCreatedTotal - $previousTotal) * 60 / $elapsed;
+        $window = $this->boundedIntConfig('release_yield_window_seconds', 600, 60, 3_600);
+        $ring = [];
+        $stored = $previous['release_created_samples'] ?? [];
+        foreach (is_array($stored) ? $stored : [] as $sample) {
+            if (! is_array($sample) || ! isset($sample[0], $sample[1])) {
+                $ring = [];
+                break;
+            }
+            $at = (int) $sample[0];
+            $total = (int) $sample[1];
+            $last = $ring === [] ? null : $ring[array_key_last($ring)];
+            // Strictly older than the previous observation and monotonic in
+            // both time and count, or the stored ring is not trusted at all.
+            if ($at <= 0 || $at > $previousObservedAt || $total > $previousTotal
+                || ($last !== null && ($at <= $last[0] || $total < $last[1]))
+            ) {
+                $ring = [];
+                break;
+            }
+            $ring[] = [$at, $total];
+        }
+        $last = $ring === [] ? null : $ring[array_key_last($ring)];
+        if ($last === null || $last[0] < $previousObservedAt) {
+            $ring[] = [$previousObservedAt, $previousTotal];
+        }
+        $ring[] = $current;
+
+        $anchor = 0;
+        foreach ($ring as $index => $sample) {
+            if ($sample[0] <= $now - $window) {
+                $anchor = $index;
+            }
+        }
+        // Keep the anchor and everything newer; bound the ring regardless.
+        $ring = array_slice($ring, max($anchor, count($ring) - 256));
+        [$anchorAt, $anchorTotal] = $ring[0];
+
+        return [(float) (($releaseCreatedTotal - $anchorTotal) * 60 / ($now - $anchorAt)), $ring];
     }
 }

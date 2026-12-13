@@ -97,6 +97,19 @@ final readonly class PipelineSnapshot
         // in for a failed fetch; the age is how old that sample is.
         public string $safetySampleSource = 'live',
         public int $safetySampleAgeSeconds = 0,
+        // Slow per-cycle EWMA of the same backlog rates, used only to project
+        // growth for the adaptive header timer. Empty means "not measured":
+        // readers fall back to $backlogEwmaPerMinute.
+        /** @var array<string, float> */
+        public array $backlogProjectionEwmaPerMinute = [],
+        // Consecutive snapshots with a deadlock-delta or burst breach; those
+        // triggers publish fail_safe only once this reaches the configured
+        // count.
+        public int $databaseSoftBreachStreak = 0,
+        // Trailing (observed_at, release_created_total) samples the release
+        // yield is measured over.
+        /** @var list<array{0: int, 1: int}> */
+        public array $releaseCreatedSamples = [],
     ) {}
 
     public function withPermitOutcome(
@@ -190,6 +203,9 @@ final readonly class PipelineSnapshot
             profileOverride: $this->profileOverride,
             safetySampleSource: $this->safetySampleSource,
             safetySampleAgeSeconds: $this->safetySampleAgeSeconds,
+            backlogProjectionEwmaPerMinute: $this->backlogProjectionEwmaPerMinute,
+            databaseSoftBreachStreak: $this->databaseSoftBreachStreak,
+            releaseCreatedSamples: $this->releaseCreatedSamples,
         );
     }
 

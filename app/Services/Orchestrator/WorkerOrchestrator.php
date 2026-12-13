@@ -621,6 +621,7 @@ class WorkerOrchestrator
                     'hard_breach_at' => $snapshot->databaseRowLockHardBreachAt,
                     'current_wait_started_at' => $snapshot->databaseCurrentWaitStartedAt,
                     'admission_safe' => $snapshot->databaseAdmissionSafe,
+                    'soft_breach_streak' => $snapshot->databaseSoftBreachStreak,
                 ],
                 'storage_available_bytes' => $snapshot->storageAvailableBytes,
                 'safety_sample' => [
@@ -634,6 +635,7 @@ class WorkerOrchestrator
                 'backfill_window' => (new BackfillWindow)->pausedGroups(),
                 'rates_per_minute' => $snapshot->backlogRatesPerMinute,
                 'ewma_per_minute' => $snapshot->backlogEwmaPerMinute,
+                'projection_ewma_per_minute' => $snapshot->backlogProjectionEwmaPerMinute,
                 'oldest_age_seconds' => [
                     'binaries' => $snapshot->oldestBinaryAgeSeconds,
                     'collections' => $snapshot->oldestCollectionAgeSeconds,

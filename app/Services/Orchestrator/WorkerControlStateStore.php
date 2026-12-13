@@ -169,6 +169,7 @@ class WorkerControlStateStore
             'release_total' => $snapshot->releaseTotal,
             'release_created_total' => $snapshot->releaseCreatedTotal,
             'release_yield_per_minute' => $snapshot->releaseYieldPerMinute,
+            'release_created_samples' => $snapshot->releaseCreatedSamples,
             'database_deadlocks' => $snapshot->databaseDeadlocks,
             'database_current_waits' => $snapshot->databaseCurrentWaits,
             'database_row_lock_waits' => $snapshot->databaseRowLockWaits,
@@ -181,10 +182,14 @@ class WorkerControlStateStore
             'database_row_lock_hard_breach_at' => $snapshot->databaseRowLockHardBreachAt,
             'database_current_wait_started_at' => $snapshot->databaseCurrentWaitStartedAt,
             'database_admission_safe' => $snapshot->databaseAdmissionSafe,
+            'database_soft_breach_streak' => $snapshot->databaseSoftBreachStreak,
             'observed_at' => $snapshot->observedAt,
         ];
         foreach ($snapshot->backlogEwmaPerMinute as $stage => $rate) {
             $value['ewma_'.$stage] = $rate;
+        }
+        foreach ($snapshot->backlogProjectionEwmaPerMinute as $stage => $rate) {
+            $value['projection_ewma_'.$stage] = $rate;
         }
         Cache::store((string) config('nntmux.orchestrator.state_store', 'redis'))->forever(self::SNAPSHOT_KEY, $value);
     }

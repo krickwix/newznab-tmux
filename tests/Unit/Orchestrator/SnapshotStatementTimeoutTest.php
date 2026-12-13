@@ -63,6 +63,76 @@ final class SnapshotStatementTimeoutTest extends TestCase
         ], $statements);
     }
 
+    public function test_the_oldest_binary_age_walk_runs_inside_the_statement_bound(): void
+    {
+        $this->assertPipelineRunsInsideTheBound('walk', 'FORCE INDEX (ix_collection_dateadded)');
+    }
+
+    public function test_the_legacy_oldest_binary_age_form_runs_inside_the_statement_bound(): void
+    {
+        $this->assertPipelineRunsInsideTheBound('legacy', 'MIN(c.dateadded)');
+    }
+
+    /**
+     * The walk replaced the single-pass MIN on the condition that a bad plan
+     * is bounded by max_statement_time rather than holding the lease
+     * (2026-11-29). Prove capture() issues the pipeline statement between
+     * arming the bound and restoring it.
+     */
+    private function assertPipelineRunsInsideTheBound(string $mode, string $marker): void
+    {
+        config([
+            'nntmux.orchestrator.snapshot_statement_timeout_seconds' => 20,
+            'nntmux.orchestrator.body_recovery_source_groups' => [],
+            'nntmux.orchestrator.body_recovery_source_regex_ids' => [],
+            'nntmux.orchestrator.oldest_binary_age_mode' => $mode,
+        ]);
+        $log = [];
+        DB::shouldReceive('connection')->andReturn($connection = Mockery::mock());
+        $connection->shouldReceive('getDriverName')->andReturn('mariadb');
+        $connection->shouldReceive('scalar')
+            ->with('SELECT @@SESSION.max_statement_time')
+            ->andReturn(0.0);
+        $connection->shouldReceive('statement')->andReturnUsing(
+            function (string $sql) use (&$log): bool {
+                $log[] = $sql;
+
+                return true;
+            }
+        );
+        DB::shouldReceive('selectOne')->andReturnUsing(
+            function (string $sql) use (&$log, $marker): ?object {
+                if (str_contains($sql, 'AS oldest_binary_age')) {
+                    $log[] = str_contains($sql, $marker) ? 'pipeline' : 'pipeline in the wrong mode';
+
+                    throw new RuntimeException('max_statement_time exceeded');
+                }
+
+                return null;
+            }
+        );
+        DB::shouldReceive('select')->andReturn([]);
+        DB::shouldReceive('scalar')->andReturn(0);
+        $repository = new PipelineSnapshotRepository(
+            new PrometheusSafetySignalProvider,
+            app(NzbBacklogCreationService::class),
+        );
+
+        $thrown = null;
+        try {
+            $repository->capture();
+        } catch (RuntimeException $e) {
+            $thrown = $e->getMessage();
+        }
+
+        self::assertSame('max_statement_time exceeded', $thrown);
+        self::assertSame([
+            'SET SESSION max_statement_time = 20',
+            'pipeline',
+            'SET SESSION max_statement_time = 0',
+        ], $log);
+    }
+
     public function test_the_bound_is_restored_even_when_the_capture_throws(): void
     {
         config(['nntmux.orchestrator.snapshot_statement_timeout_seconds' => 20]);

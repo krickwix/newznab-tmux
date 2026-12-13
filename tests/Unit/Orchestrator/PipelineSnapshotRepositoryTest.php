@@ -145,6 +145,9 @@ final class PipelineSnapshotRepositoryTest extends TestCase
 
     public function test_row_lock_hard_breaches_cover_window_burst_instant_deadlock_current_wait_and_missing_metrics(): void
     {
+        // Every trigger on its first sample; the consecutive-sample rule for
+        // deadlock and burst has its own tests below.
+        config(['nntmux.orchestrator.database_soft_breach_consecutive' => 1]);
         $repository = new PipelineSnapshotRepository(
             new PrometheusSafetySignalProvider,
             app(NzbBacklogCreationService::class),
@@ -193,6 +196,7 @@ final class PipelineSnapshotRepositoryTest extends TestCase
 
     public function test_deadlock_hard_count_sets_how_many_new_deadlocks_breach(): void
     {
+        config(['nntmux.orchestrator.database_soft_breach_consecutive' => 1]);
         $repository = new PipelineSnapshotRepository(
             new PrometheusSafetySignalProvider,
             app(NzbBacklogCreationService::class),
@@ -219,6 +223,119 @@ final class PipelineSnapshotRepositoryTest extends TestCase
         self::assertTrue($method->invoke($repository, 25, 0, 100, $previous, 1_120)['database_waits_safe']);
         self::assertTrue($method->invoke($repository, 26, 0, 100, $previous, 1_120)['database_waits_safe']);
         self::assertFalse($method->invoke($repository, 27, 0, 100, $previous, 1_120)['database_waits_safe']);
+    }
+
+    public function test_a_single_deadlock_or_burst_sample_blocks_admission_but_does_not_publish_fail_safe(): void
+    {
+        config([
+            'nntmux.orchestrator.database_deadlock_hard_count' => 3,
+            'nntmux.orchestrator.database_soft_breach_consecutive' => 2,
+        ]);
+        $repository = new PipelineSnapshotRepository(
+            new PrometheusSafetySignalProvider,
+            app(NzbBacklogCreationService::class),
+        );
+        $method = new ReflectionMethod($repository, 'databaseContentionTelemetry');
+        $previous = $this->cleanContentionBaseline();
+
+        // Three new deadlocks, no row-lock waits at all.
+        $first = $method->invoke($repository, 27, 0, 100, $previous, 1_120);
+        self::assertTrue($first['database_waits_safe'], 'One deadlock sample must not flip the fleet to fail_safe.');
+        self::assertSame(1, $first['database_soft_breach_streak']);
+        self::assertTrue($first['database_row_lock_admission_blocked']);
+        self::assertFalse($first['database_admission_safe']);
+        self::assertSame(1_120, $first['database_row_lock_hard_breach_at'], 'Admission cooldown starts at once.');
+
+        $second = $method->invoke($repository, 30, 0, 100, array_merge($previous, $first, [
+            'database_deadlocks' => 27,
+            'observed_at' => 1_120,
+        ]), 1_140);
+        self::assertFalse($second['database_waits_safe'], 'The second consecutive deadlock sample is a hard breach.');
+        self::assertSame(2, $second['database_soft_breach_streak']);
+
+        // A burst (12 waits in 20 s = 36/min, above the instant rate too, so
+        // raise the instant threshold, and start the window recently so it
+        // is incomplete, to isolate the burst trigger).
+        config(['nntmux.orchestrator.database_row_lock_instant_hard_rate' => 1_000.0]);
+        $burst = $method->invoke($repository, 24, 0, 112, array_merge($previous, [
+            'database_row_lock_window_started_at' => 1_100,
+        ]), 1_120);
+        self::assertTrue($burst['database_waits_safe']);
+        self::assertSame(1, $burst['database_soft_breach_streak']);
+        self::assertTrue($burst['database_row_lock_admission_blocked']);
+    }
+
+    public function test_a_clean_sample_resets_the_soft_breach_streak(): void
+    {
+        config([
+            'nntmux.orchestrator.database_deadlock_hard_count' => 3,
+            'nntmux.orchestrator.database_soft_breach_consecutive' => 2,
+        ]);
+        $repository = new PipelineSnapshotRepository(
+            new PrometheusSafetySignalProvider,
+            app(NzbBacklogCreationService::class),
+        );
+        $method = new ReflectionMethod($repository, 'databaseContentionTelemetry');
+        $previous = $this->cleanContentionBaseline();
+
+        $first = $method->invoke($repository, 27, 0, 100, $previous, 1_120);
+        $clean = $method->invoke($repository, 27, 0, 100, array_merge($previous, $first, [
+            'database_deadlocks' => 27,
+            'observed_at' => 1_120,
+        ]), 1_140);
+        self::assertSame(0, $clean['database_soft_breach_streak']);
+        self::assertTrue($clean['database_waits_safe']);
+
+        $again = $method->invoke($repository, 30, 0, 100, array_merge($previous, $clean, [
+            'database_deadlocks' => 27,
+            'observed_at' => 1_140,
+        ]), 1_160);
+        self::assertTrue($again['database_waits_safe'], 'Alternating samples are not consecutive.');
+        self::assertSame(1, $again['database_soft_breach_streak']);
+    }
+
+    public function test_current_wait_and_rate_breaches_stay_immediate_under_the_soft_breach_rule(): void
+    {
+        config(['nntmux.orchestrator.database_soft_breach_consecutive' => 5]);
+        $repository = new PipelineSnapshotRepository(
+            new PrometheusSafetySignalProvider,
+            app(NzbBacklogCreationService::class),
+        );
+        $method = new ReflectionMethod($repository, 'databaseContentionTelemetry');
+        $previous = $this->cleanContentionBaseline();
+
+        // A current wait that started 30 s ago (the default hard bound).
+        $wait = $method->invoke($repository, 24, 1, 100, array_merge($previous, [
+            'database_current_waits' => 1,
+            'database_current_wait_started_at' => 1_090,
+        ]), 1_120);
+        self::assertFalse($wait['database_waits_safe']);
+
+        // 30 waits/minute instantaneously.
+        $instant = $method->invoke($repository, 24, 0, 105, $previous, 1_110);
+        self::assertFalse($instant['database_waits_safe']);
+        self::assertSame(0, $instant['database_soft_breach_streak']);
+
+        // Unreadable status counters still fail closed at once.
+        self::assertFalse($method->invoke($repository, null, 0, 100, $previous, 1_120)['database_waits_safe']);
+    }
+
+    /** @return array<string, int|bool> */
+    private function cleanContentionBaseline(): array
+    {
+        return [
+            'schema_version' => 3,
+            'database_deadlocks' => 24,
+            'database_current_waits' => 0,
+            'database_row_lock_waits' => 100,
+            'database_row_lock_window_started_at' => 1_000,
+            'database_row_lock_window_start_count' => 100,
+            'database_row_lock_admission_blocked' => false,
+            'database_row_lock_hard_breach_at' => 0,
+            'database_current_wait_started_at' => 0,
+            'database_admission_safe' => true,
+            'observed_at' => 1_100,
+        ];
     }
 
     public function test_row_lock_rates_above_the_former_config_clamps_take_effect(): void
@@ -289,6 +406,49 @@ final class PipelineSnapshotRepositoryTest extends TestCase
             self::assertSame(1000.0, $orchestrator['database_row_lock_admission_block_rate']);
             self::assertSame(2000.0, $orchestrator['database_row_lock_hard_rate']);
             self::assertSame(1, $orchestrator['database_deadlock_hard_count']);
+        } finally {
+            foreach ($saved as $key => $value) {
+                $this->setEnvironmentValue($key, $value === false ? null : $value);
+            }
+        }
+    }
+
+    public function test_config_file_parses_the_new_orchestrator_keys_tolerantly(): void
+    {
+        $keys = [
+            'NNTMUX_ORCHESTRATOR_DB_SOFT_BREACH_CONSECUTIVE',
+            'NNTMUX_ORCHESTRATOR_PROJECTION_EWMA_ALPHA',
+            'NNTMUX_ORCHESTRATOR_ADAPTIVE_PROJECTION_HORIZON_MINUTES',
+            'NNTMUX_ORCHESTRATOR_OLDEST_BINARY_AGE_MODE',
+        ];
+        $saved = [];
+        foreach ($keys as $key) {
+            $saved[$key] = getenv($key);
+        }
+
+        try {
+            // A blank ConfigMap key (envsubst) must mean "default", not 0.
+            foreach ($keys as $key) {
+                $this->setEnvironmentValue($key, '');
+            }
+            $orchestrator = (require base_path('config/nntmux.php'))['orchestrator'];
+            self::assertSame(2, $orchestrator['database_soft_breach_consecutive']);
+            self::assertSame(0.05, $orchestrator['projection_ewma_alpha']);
+            self::assertSame(60, $orchestrator['adaptive_projection_horizon_minutes']);
+            self::assertSame('walk', $orchestrator['oldest_binary_age_mode']);
+
+            $this->setEnvironmentValue('NNTMUX_ORCHESTRATOR_DB_SOFT_BREACH_CONSECUTIVE', '0');
+            $this->setEnvironmentValue('NNTMUX_ORCHESTRATOR_PROJECTION_EWMA_ALPHA', '0.3');
+            $this->setEnvironmentValue('NNTMUX_ORCHESTRATOR_ADAPTIVE_PROJECTION_HORIZON_MINUTES', '120');
+            $orchestrator = (require base_path('config/nntmux.php'))['orchestrator'];
+            self::assertSame(1, $orchestrator['database_soft_breach_consecutive']);
+            self::assertSame(0.3, $orchestrator['projection_ewma_alpha']);
+            self::assertSame(120, $orchestrator['adaptive_projection_horizon_minutes']);
+
+            $this->setEnvironmentValue('NNTMUX_ORCHESTRATOR_OLDEST_BINARY_AGE_MODE', 'Legacy');
+            self::assertSame('legacy', (require base_path('config/nntmux.php'))['orchestrator']['oldest_binary_age_mode']);
+            $this->setEnvironmentValue('NNTMUX_ORCHESTRATOR_OLDEST_BINARY_AGE_MODE', 'nonsense');
+            self::assertSame('walk', (require base_path('config/nntmux.php'))['orchestrator']['oldest_binary_age_mode']);
         } finally {
             foreach ($saved as $key => $value) {
                 $this->setEnvironmentValue($key, $value === false ? null : $value);
@@ -1374,6 +1534,55 @@ final class PipelineSnapshotRepositoryTest extends TestCase
         }
     }
 
+    public function test_projection_ewma_is_a_slow_ewma_of_the_same_rate_seeded_from_its_own_key(): void
+    {
+        config([
+            'nntmux.orchestrator.snapshot_max_age_seconds' => 180,
+            'nntmux.orchestrator.projection_ewma_alpha' => 0.05,
+        ]);
+        $repository = new PipelineSnapshotRepository(
+            new PrometheusSafetySignalProvider,
+            app(NzbBacklogCreationService::class),
+        );
+        $method = new ReflectionMethod($repository, 'rates');
+
+        // +60,000 binaries in 60 s: a single run's burst.
+        [$rates, $ewma, $projection] = $method->invoke($repository, ['binaries' => 160_000, 'releases' => 5], [
+            'schema_version' => 5,
+            'binaries' => 100_000,
+            'releases' => 5,
+            'ewma_binaries' => 0.0,
+            'projection_ewma_binaries' => 1_000.0,
+            'observed_at' => time() - 60,
+        ]);
+
+        self::assertEqualsWithDelta(60_000.0, $rates['binaries'], 2_000.0);
+        // fast: 0.3 x rate; slow: 0.05 x rate + 0.95 x its own previous value.
+        self::assertEqualsWithDelta(0.3 * $rates['binaries'], $ewma['binaries'], 0.001);
+        self::assertEqualsWithDelta(0.05 * $rates['binaries'] + 950.0, $projection['binaries'], 0.001);
+        // A previous snapshot without the new key seeds it at zero, never
+        // from the fast EWMA.
+        self::assertSame(0.0, $projection['releases']);
+    }
+
+    public function test_stale_previous_snapshots_reset_the_projection_ewma_too(): void
+    {
+        config(['nntmux.orchestrator.snapshot_max_age_seconds' => 180]);
+        $repository = new PipelineSnapshotRepository(
+            new PrometheusSafetySignalProvider,
+            app(NzbBacklogCreationService::class),
+        );
+        $method = new ReflectionMethod($repository, 'rates');
+
+        [, , $projection] = $method->invoke($repository, ['parts' => 200], [
+            'parts' => 100,
+            'projection_ewma_parts' => 99.0,
+            'observed_at' => time() - 181,
+        ]);
+
+        self::assertSame(0.0, $projection['parts']);
+    }
+
     public function test_stale_or_future_previous_snapshots_cannot_influence_rates_or_ewma(): void
     {
         config(['nntmux.orchestrator.snapshot_max_age_seconds' => 180]);
@@ -1402,40 +1611,118 @@ final class PipelineSnapshotRepositoryTest extends TestCase
             new PrometheusSafetySignalProvider,
             app(NzbBacklogCreationService::class),
         );
-        $method = new ReflectionMethod($repository, 'releaseYieldPerMinute');
+        $method = new ReflectionMethod($repository, 'releaseYield');
 
-        self::assertSame(3.0, $method->invoke($repository, 103, [
+        self::assertSame(3.0, $this->yieldOnly($method->invoke($repository, 103, [
             'schema_version' => 5,
             'release_created_total' => 100,
             'observed_at' => 1_000,
-        ], 1_060));
+        ], 1_060)));
 
         // Each of the three below is unmeasurable, not idle, and must report
         // null: a zero here is indistinguishable from a pipeline that genuinely
         // produced nothing, which is what let a stale sample reset recovery
         // progress on a healthy pipeline.
-        self::assertNull($method->invoke($repository, 99, [
+        self::assertNull($this->yieldOnly($method->invoke($repository, 99, [
             'schema_version' => 5,
             'release_created_total' => 100,
             'observed_at' => 1_000,
-        ], 1_060), 'A counter that moved backwards is a reset, not zero yield.');
-        self::assertNull($method->invoke($repository, 103, [
+        ], 1_060)), 'A counter that moved backwards is a reset, not zero yield.');
+        self::assertNull($this->yieldOnly($method->invoke($repository, 103, [
             'schema_version' => 4,
             'release_created_total' => 100,
             'observed_at' => 1_000,
-        ], 1_060), 'An older schema cannot be compared against.');
-        self::assertNull($method->invoke($repository, 103, [
+        ], 1_060)), 'An older schema cannot be compared against.');
+        self::assertNull($this->yieldOnly($method->invoke($repository, 103, [
             'schema_version' => 5,
             'release_created_total' => 100,
             'observed_at' => 800,
-        ], 1_060), 'A window beyond snapshot_max_age_seconds is stale, not zero.');
+        ], 1_060)), 'A window beyond snapshot_max_age_seconds is stale, not zero.');
 
         // A measured zero is still zero.
-        self::assertSame(0.0, $method->invoke($repository, 100, [
+        self::assertSame(0.0, $this->yieldOnly($method->invoke($repository, 100, [
             'schema_version' => 5,
             'release_created_total' => 100,
             'observed_at' => 1_000,
-        ], 1_060));
+        ], 1_060)));
+    }
+
+    public function test_release_yield_is_measured_over_a_trailing_window_not_one_cycle(): void
+    {
+        config([
+            'nntmux.orchestrator.snapshot_max_age_seconds' => 180,
+            'nntmux.orchestrator.release_yield_window_seconds' => 600,
+        ]);
+        $repository = new PipelineSnapshotRepository(
+            new PrometheusSafetySignalProvider,
+            app(NzbBacklogCreationService::class),
+        );
+        $method = new ReflectionMethod($repository, 'releaseYield');
+
+        // Live shape: 10 releases in one batch, then 20 s cycles with none.
+        // A one-cycle delta reads 0 here; the 10 min window does not.
+        $previous = ['schema_version' => 5, 'release_created_total' => 100, 'observed_at' => 1_000, 'release_created_samples' => []];
+        $yields = [];
+        $total = 100;
+        for ($now = 1_020; $now <= 1_800; $now += 20) {
+            if ($now === 1_100) {
+                $total += 10;
+            }
+            [$yield, $ring] = $method->invoke($repository, $total, $previous, $now);
+            $yields[$now] = $yield;
+            $previous = [
+                'schema_version' => 5,
+                'release_created_total' => $total,
+                'observed_at' => $now,
+                'release_created_samples' => $ring,
+            ];
+            self::assertLessThanOrEqual(256, count($ring));
+        }
+
+        self::assertSame(0.0, $yields[1_020]);
+        // 10 releases over the 600 s window: 1/min, not 0 one cycle later.
+        self::assertSame(1.0, $yields[1_640]);
+        self::assertGreaterThan(0.0, $yields[1_120]);
+        // Once the batch leaves the window the yield returns to 0.
+        self::assertSame(0.0, $yields[1_720]);
+        // Anchor plus samples newer than the window, never the whole history.
+        self::assertLessThanOrEqual(32, count($previous['release_created_samples']));
+    }
+
+    public function test_release_yield_ring_resets_on_stale_reset_or_untrusted_samples(): void
+    {
+        config(['nntmux.orchestrator.snapshot_max_age_seconds' => 180]);
+        $repository = new PipelineSnapshotRepository(
+            new PrometheusSafetySignalProvider,
+            app(NzbBacklogCreationService::class),
+        );
+        $method = new ReflectionMethod($repository, 'releaseYield');
+
+        [$yield, $ring] = $method->invoke($repository, 90, [
+            'schema_version' => 5,
+            'release_created_total' => 100,
+            'observed_at' => 1_000,
+            'release_created_samples' => [[900, 50], [1_000, 100]],
+        ], 1_020);
+        self::assertNull($yield);
+        self::assertSame([[1_020, 90]], $ring);
+
+        // A stored sample newer than the previous observation or with a
+        // higher count is not trusted; the window falls back to one cycle.
+        [$yield, $ring] = $method->invoke($repository, 106, [
+            'schema_version' => 5,
+            'release_created_total' => 100,
+            'observed_at' => 1_000,
+            'release_created_samples' => [[900, 500], [1_000, 100]],
+        ], 1_060);
+        self::assertSame(6.0, $yield);
+        self::assertSame([[1_000, 100], [1_060, 106]], $ring);
+    }
+
+    /** @param array{0: ?float, 1: list<array{0: int, 1: int}>} $result */
+    private function yieldOnly(array $result): ?float
+    {
+        return $result[0];
     }
 
     public function test_backfill_candidates_are_bounded_to_fresh_current_valid_ranges(): void

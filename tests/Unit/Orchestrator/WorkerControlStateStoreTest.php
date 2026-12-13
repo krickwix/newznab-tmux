@@ -121,6 +121,8 @@ final class WorkerControlStateStoreTest extends TestCase
             schedulableCollectionsBacklog: 10,
             releaseYieldPerMinute: 1.5,
             releaseCreatedTotal: 67,
+            databaseSoftBreachStreak: 1,
+            releaseCreatedSamples: [[1, 60], [7, 67]],
         ));
 
         self::assertSame([
@@ -138,6 +140,7 @@ final class WorkerControlStateStoreTest extends TestCase
             'release_total' => 66,
             'release_created_total' => 67,
             'release_yield_per_minute' => 1.5,
+            'release_created_samples' => [[1, 60], [7, 67]],
             'database_deadlocks' => 6,
             'database_current_waits' => 3,
             'database_row_lock_waits' => 81,
@@ -150,8 +153,27 @@ final class WorkerControlStateStoreTest extends TestCase
             'database_row_lock_hard_breach_at' => 90,
             'database_current_wait_started_at' => 75,
             'database_admission_safe' => false,
+            'database_soft_breach_streak' => 1,
             'observed_at' => 7,
         ], $store->previousSnapshot());
+    }
+
+    public function test_it_persists_the_projection_ewma_beside_the_fast_one(): void
+    {
+        $store = new WorkerControlStateStore;
+        $store->storeSnapshot(new PipelineSnapshot(
+            partsBacklog: 1,
+            binariesBacklog: 2,
+            collectionsBacklog: 3,
+            releasesBacklog: 4,
+            nzbsBacklog: 5,
+            backlogEwmaPerMinute: ['binaries' => 300.0],
+            backlogProjectionEwmaPerMinute: ['binaries' => 12.5],
+        ));
+
+        $previous = $store->previousSnapshot();
+        self::assertSame(300.0, $previous['ewma_binaries'] ?? null);
+        self::assertSame(12.5, $previous['projection_ewma_binaries'] ?? null);
     }
 
     public function test_it_round_trips_and_clears_a_backfill_permit_observation(): void
