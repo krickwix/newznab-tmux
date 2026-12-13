@@ -23,6 +23,63 @@ class PostProcessRunner extends BaseRunner
     }
 
     /**
+     * Split GUID bucket chars into at most $maxProcesses groups, dealt
+     * round-robin so group sizes differ by at most one. Empty and duplicate
+     * chars are dropped; order within a group follows the input order.
+     *
+     * @param  list<string>  $chars
+     * @return list<list<string>>
+     */
+    public static function groupGuidBuckets(array $chars, int $maxProcesses): array
+    {
+        $chars = array_values(array_unique(array_filter($chars, static fn (string $c): bool => $c !== '')));
+        if ($chars === []) {
+            return [];
+        }
+
+        $groupCount = min(max(1, $maxProcesses), count($chars));
+        $groups = array_fill(0, $groupCount, []);
+        foreach ($chars as $i => $char) {
+            $groups[$i % $groupCount][] = $char;
+        }
+
+        return $groups;
+    }
+
+    /**
+     * Build the `postprocess:guid` child commands for a bucket queue.
+     *
+     * With nntmux.postprocess_batched_guids on (the default), buckets are
+     * grouped into min(maxProcesses, buckets) children that each walk a
+     * comma-separated char list, so parallelism is unchanged but every child
+     * pays the bootstrap and NNTP login once for several buckets. With it
+     * off, one child per bucket is emitted exactly as before.
+     *
+     * @param  array<int, object{id?: mixed}>  $releases
+     * @return list<string>
+     */
+    public static function buildGuidCommands(array $releases, int $maxProcesses, string $type): array
+    {
+        $chars = [];
+        foreach ($releases as $release) {
+            // id may already be a single GUID bucket char; if not, take first char defensively
+            $chars[] = isset($release->id) ? substr((string) $release->id, 0, 1) : '';
+        }
+
+        if ((bool) config('nntmux.postprocess_batched_guids', true) !== true) {
+            return array_map(
+                static fn (string $char): string => PHP_BINARY.' artisan postprocess:guid '.$type.' '.$char,
+                $chars
+            );
+        }
+
+        return array_map(
+            static fn (array $group): string => PHP_BINARY.' artisan postprocess:guid '.$type.' '.implode(',', $group),
+            self::groupGuidBuckets($chars, $maxProcesses)
+        );
+    }
+
+    /**
      * @param  array<int, object{id?: mixed}>  $releases
      */
     private function runPostProcess(array $releases, int $maxProcesses, string $type, string $desc): void
@@ -33,15 +90,10 @@ class PostProcessRunner extends BaseRunner
             return;
         }
 
+        $commands = self::buildGuidCommands($releases, $maxProcesses, $type);
+
         // If streaming is enabled, run commands with real-time output
         if ((bool) config('nntmux.stream_fork_output', false) === true) {
-            $commands = [];
-            foreach ($releases as $release) {
-                // id may already be a single GUID bucket char; if not, take first char defensively
-                $char = isset($release->id) ? substr((string) $release->id, 0, 1) : '';
-                // Use postprocess:guid command which accepts the GUID character
-                $commands[] = PHP_BINARY.' artisan postprocess:guid '.$type.' '.$char;
-            }
             $this->runStreamingCommands($commands, $maxProcesses, $desc); // @phpstan-ignore argument.type
 
             return;
@@ -50,10 +102,8 @@ class PostProcessRunner extends BaseRunner
         $count = count($releases);
         $this->headerStart('postprocess: '.$desc, $count, $maxProcesses);
 
-        if ($count <= 1 || $maxProcesses <= 1) {
-            foreach ($releases as $release) {
-                $char = isset($release->id) ? substr((string) $release->id, 0, 1) : '';
-                $command = PHP_BINARY.' artisan postprocess:guid '.$type.' '.$char;
+        if (count($commands) <= 1 || $maxProcesses <= 1) {
+            foreach ($commands as $command) {
                 echo $this->executeCommand($command);
                 cli()->primary('Finished task for '.$desc);
             }
@@ -62,14 +112,11 @@ class PostProcessRunner extends BaseRunner
         }
 
         // Process in batches using Laravel's native Concurrency facade
-        $batches = array_chunk($releases, max(1, $maxProcesses));
+        $batches = array_chunk($commands, max(1, $maxProcesses));
 
         foreach ($batches as $batchIndex => $batch) {
             $tasks = [];
-            foreach ($batch as $idx => $release) {
-                $char = isset($release->id) ? substr((string) $release->id, 0, 1) : '';
-                // Use postprocess:guid command which accepts the GUID character
-                $command = PHP_BINARY.' artisan postprocess:guid '.$type.' '.$char;
+            foreach ($batch as $idx => $command) {
                 $tasks[$idx] = fn () => $this->executeCommand($command);
             }
 

@@ -21,7 +21,7 @@ class PostProcessGuid extends Command
      */
     protected $signature = 'postprocess:guid
                             {type : Type: additional, nfo, movie, tv, anime, books, music, console, or games}
-                            {guid : First character of release guid (a-f, 0-9)}
+                            {guid : First character of release guid (a-f, 0-9), or a comma-separated list of them (e.g. 0,3,a) processed serially}
                             {renamed? : For movie/tv: process renamed only (optional)}';
 
     /**
@@ -30,6 +30,8 @@ class PostProcessGuid extends Command
      * @var string
      */
     protected $description = 'Post process releases by GUID character';
+
+    private ?NNTPService $nntp = null;
 
     public function __construct(
         private readonly PostProcessService $postProcessService,
@@ -40,19 +42,54 @@ class PostProcessGuid extends Command
 
     /**
      * Execute the console command.
+     *
+     * Several bucket chars can share one invocation so the runner pays the
+     * PHP bootstrap and NNTP login once per child instead of once per bucket.
+     * Buckets run serially; a failure in one is reported and the remaining
+     * buckets still run.
      */
     public function handle(): int
     {
-        $type = $this->argument('type');
-        $guid = $this->argument('guid');
+        $type = (string) $this->argument('type');
+        $guids = self::parseGuidList((string) $this->argument('guid'));
         $renamed = $this->argument('renamed') ?? '';
 
-        if (! $this->isValidChar($guid)) {
+        if ($guids === null) {
             $this->error('GUID character must be a-f or 0-9.');
 
             return self::FAILURE;
         }
 
+        $status = self::SUCCESS;
+        foreach ($guids as $guid) {
+            if ($this->processBucket($type, $guid, $renamed) !== self::SUCCESS) {
+                $status = self::FAILURE;
+            }
+        }
+
+        return $status;
+    }
+
+    /**
+     * Split the guid argument into validated, de-duplicated bucket chars.
+     *
+     * @return list<string>|null null when any entry is not a single a-f/0-9 char
+     */
+    public static function parseGuidList(string $argument): ?array
+    {
+        $chars = [];
+        foreach (explode(',', $argument) as $char) {
+            if (! self::isValidChar($char)) {
+                return null;
+            }
+            $chars[$char] = true;
+        }
+
+        return array_map('strval', array_keys($chars));
+    }
+
+    private function processBucket(string $type, string $guid, string $renamed): int
+    {
         try {
             match ($type) {
                 'additional' => $this->processAdditional($guid),
@@ -95,9 +132,10 @@ class PostProcessGuid extends Command
      */
     private function processNfo(string $guid): void
     {
-        $nntp = $this->getNntp();
+        // One NNTP login per invocation, shared by every bucket in the list.
+        $this->nntp ??= $this->getNntp();
         (new NfoService)->processNfoFiles(
-            $nntp,
+            $this->nntp,
             '',
             $guid,
             (bool) Settings::settingValue('lookupimdb'),
@@ -108,7 +146,7 @@ class PostProcessGuid extends Command
     /**
      * Check if the character contains a-f or 0-9.
      */
-    private function isValidChar(string $char): bool
+    private static function isValidChar(string $char): bool
     {
         return \in_array(
             $char,

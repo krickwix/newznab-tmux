@@ -7,6 +7,7 @@ namespace Tests\Unit;
 use App\Models\Category;
 use App\Services\NfoService;
 use App\Services\Nzb\NzbService;
+use App\Services\Releases\ReleaseBrowseService;
 use Illuminate\Support\Facades\DB;
 use Tests\TestCase;
 
@@ -25,6 +26,7 @@ class NfoServiceTest extends TestCase
             guid VARCHAR(255) NULL,
             nfostatus INTEGER DEFAULT -1,
             nzbstatus INTEGER DEFAULT 0,
+            passwordstatus INTEGER NOT NULL DEFAULT -1,
             categories_id INTEGER DEFAULT 10
         )');
 
@@ -103,5 +105,39 @@ class NfoServiceTest extends TestCase
             'SELECT r.id FROM releases r WHERE 1=1 '.NfoService::NfoQueryString().' ORDER BY r.id'
         );
         $this->assertSame([70003], array_map(static fn (object $row): int => (int) $row->id, $schedulerRows));
+    }
+
+    public function test_nfo_processing_skips_releases_already_marked_passworded(): void
+    {
+        $rows = [
+            70010 => ReleaseBrowseService::PASSWD_RAR,
+            70011 => -1,
+            70012 => ReleaseBrowseService::PASSWD_NONE,
+            70013 => -2,
+        ];
+        foreach ($rows as $id => $passwordStatus) {
+            DB::table('releases')->insert([
+                'id' => $id,
+                'guid' => 'pw-'.$id,
+                'nfostatus' => NfoService::NFO_UNPROC,
+                'nzbstatus' => NzbService::NZB_ADDED,
+                'passwordstatus' => $passwordStatus,
+                'categories_id' => Category::MOVIE_OTHER,
+            ]);
+        }
+
+        $service = new NfoService;
+        $query = \Closure::bind(
+            fn () => $this->buildNfoProcessingQuery('', ''),
+            $service,
+            NfoService::class,
+        )();
+
+        $this->assertSame([70011, 70012, 70013], $query->orderBy('id')->pluck('id')->map('intval')->all());
+
+        $schedulerRows = DB::select(
+            'SELECT r.id FROM releases r WHERE 1=1 '.NfoService::NfoQueryString().' ORDER BY r.id'
+        );
+        $this->assertSame([70011, 70012, 70013], array_map(static fn (object $row): int => (int) $row->id, $schedulerRows));
     }
 }
