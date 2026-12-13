@@ -1,5 +1,12 @@
 #!/bin/sh
 set -e
+# php-cli.ini caches OPcache entries in /tmp. PHP refuses to start when that
+# directory is not writable, so turn the CLI opcache off instead of failing
+# every php command. An explicit NNTMUX_OPCACHE_CLI always wins.
+if [ -z "${NNTMUX_OPCACHE_CLI+x}" ] && ! [ -w /tmp ]; then
+    echo "opcache: /tmp is not writable, disabling the CLI opcache (NNTMUX_OPCACHE_CLI=0)" >&2
+    export NNTMUX_OPCACHE_CLI=0
+fi
 # Create .env file if it doesn't exist
 if [ ! -f .env ]; then
     echo "Creating .env file from environment variables..."
