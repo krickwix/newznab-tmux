@@ -1396,6 +1396,9 @@ class NntmuxPrometheusMetrics
 
     /**
      * Per-article junk filter actions; group is the enforce allowlist or "other".
+     * The allowlist is the union of this pod's config and the groups the
+     * writers registered, so the series exist even when only the binaries
+     * worker carries NNTMUX_INGEST_JUNK_FILTER_ENFORCE_GROUPS.
      *
      * @return list<string>
      */
@@ -1405,9 +1408,14 @@ class NntmuxPrometheusMetrics
             static fn (mixed $group): string => strtolower(trim((string) $group)),
             (array) config('nntmux.ingest_junk_filter_enforce_groups', []),
         ))));
-        if (count($groups) > 16) {
+        if (count($groups) > IngestJunkFilterTelemetry::MAX_LABELLED_GROUPS) {
             $groups = [];
         }
+        $groups = array_slice(
+            array_values(array_unique(array_merge($groups, $this->junkFilterTelemetry->registeredGroups()))),
+            0,
+            IngestJunkFilterTelemetry::MAX_LABELLED_GROUPS,
+        );
         $groups[] = IngestJunkFilterTelemetry::OTHER_GROUP;
         $snapshot = $this->junkFilterTelemetry->snapshot($groups);
         $lines = [

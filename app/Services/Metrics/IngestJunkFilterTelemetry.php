@@ -34,6 +34,20 @@ final class IngestJunkFilterTelemetry
 
     private const string KEY_PREFIX = 'metrics:ingest_junk_filter:articles:';
 
+    /**
+     * Groups the writers have recorded under their own label. The exporter
+     * runs in another pod whose env need not carry the enforce allowlist
+     * (it7b: aviation was allowlisted on worker-binaries only and its series
+     * never appeared), so it reads this registry as well as its own config.
+     */
+    private const string GROUPS_KEY = 'metrics:ingest_junk_filter:groups';
+
+    /** Most labelled groups the registry holds; "other" is never stored. */
+    public const MAX_LABELLED_GROUPS = 16;
+
+    /** @var array<string, true> groups this process already registered */
+    private static array $registered = [];
+
     public function record(string $group, string $mode, int $count, string $rule = self::RULE_POSTER_SLOT): bool
     {
         if ($count < 1 || ! \in_array($mode, self::MODES, true) || ! \in_array($rule, self::RULES, true) || ! $this->validGroup($group)) {
@@ -46,6 +60,7 @@ final class IngestJunkFilterTelemetry
             if ($store->increment($key, $count) === false) {
                 $store->forever($key, $count);
             }
+            $this->register($store, strtolower($group));
 
             return true;
         } catch (Throwable) {
@@ -91,6 +106,64 @@ final class IngestJunkFilterTelemetry
         } catch (Throwable) {
             return ['available' => false, 'groups' => [], 'rules' => []];
         }
+    }
+
+    /**
+     * Labelled groups the writers registered (bounded, lower-case, never
+     * "other"); empty when the store is unreadable.
+     *
+     * @return list<string>
+     */
+    public function registeredGroups(): array
+    {
+        try {
+            return $this->sanitizeGroups($this->store()->get(self::GROUPS_KEY, []));
+        } catch (Throwable) {
+            return [];
+        }
+    }
+
+    /** Test hook: forget which groups this process already registered. */
+    public static function resetRegistrationMemo(): void
+    {
+        self::$registered = [];
+    }
+
+    /** One read (and at most one write) per group per process. */
+    private function register(Repository $store, string $group): void
+    {
+        if ($group === self::OTHER_GROUP || isset(self::$registered[$group])) {
+            return;
+        }
+        $groups = $this->sanitizeGroups($store->get(self::GROUPS_KEY, []));
+        if (! \in_array($group, $groups, true)) {
+            if (\count($groups) >= self::MAX_LABELLED_GROUPS) {
+                return;
+            }
+            $groups[] = $group;
+            sort($groups);
+            $store->forever(self::GROUPS_KEY, $groups);
+        }
+        self::$registered[$group] = true;
+    }
+
+    /** @return list<string> */
+    private function sanitizeGroups(mixed $groups): array
+    {
+        if (! \is_array($groups)) {
+            return [];
+        }
+        $clean = [];
+        foreach ($groups as $group) {
+            if (\is_string($group)) {
+                $group = strtolower(trim($group));
+                if ($group !== self::OTHER_GROUP && $this->validGroup($group)) {
+                    $clean[$group] = true;
+                }
+            }
+        }
+
+        return \array_slice(array_keys($clean), 0, self::MAX_LABELLED_GROUPS);
     }
 
     private function store(): Repository
