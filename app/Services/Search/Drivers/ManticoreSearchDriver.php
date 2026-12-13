@@ -15,6 +15,7 @@ use App\Models\Release;
 use App\Models\SteamApp;
 use App\Models\Video;
 use App\Services\Search\Contracts\SearchDriverInterface;
+use App\Services\Search\Support\SearchIndexBreaker;
 use App\Support\ReleaseSearchIndexDocument;
 use App\Support\SecondaryIndexDocuments;
 use Illuminate\Support\Facades\Cache;
@@ -60,6 +61,11 @@ class ManticoreSearchDriver implements SearchDriverInterface
 
     /** @var array<string, true> Tables already confirmed to exist (avoids repeated CREATE TABLE attempts). */
     private array $verifiedTables = [];
+
+    private ?SearchIndexBreaker $indexBreaker = null;
+
+    /** Set by replaceReleaseDocumentWithRetry() when the failure tripped the breaker. */
+    private bool $lastReleaseWriteTrippedBreaker = false;
 
     /**
      * Establishes a connection to ManticoreSearch HTTP port.
@@ -183,11 +189,66 @@ class ManticoreSearchDriver implements SearchDriverInterface
             return;
         }
 
+        if ($this->skipReleaseIndexWrite()) {
+            return;
+        }
+
         $releaseId = (int) $parameters['id'];
         if (! $this->replaceReleaseDocumentWithRetry($parameters)) {
             $this->recordReleaseIndexFailure($releaseId, 'insertRelease');
-            $this->queueReleaseReindex($releaseId);
+            // A missing table will not come back within the retry backoff;
+            // the breaker re-probes it and a repopulate covers the gap.
+            if (! $this->lastReleaseWriteTrippedBreaker) {
+                $this->queueReleaseReindex($releaseId);
+            }
         }
+    }
+
+    public function setIndexBreaker(SearchIndexBreaker $breaker): void
+    {
+        $this->indexBreaker = $breaker;
+    }
+
+    private function indexBreaker(): SearchIndexBreaker
+    {
+        return $this->indexBreaker ??= new SearchIndexBreaker;
+    }
+
+    /**
+     * True (and counted) while the releases table is known to be missing, so
+     * the caller skips the write, its 100 ms retry sleep and the reindex job.
+     */
+    private function skipReleaseIndexWrite(): bool
+    {
+        $index = (string) $this->config['indexes']['releases'];
+        if (! $this->indexBreaker()->shouldSkip($index, fn (): bool => $this->probeTableServed($index))) {
+            return false;
+        }
+
+        $this->indexBreaker()->recordSkipped($index);
+
+        return true;
+    }
+
+    /**
+     * One cheap request: DESCRIBE succeeds only when the table is served.
+     */
+    private function probeTableServed(string $index): bool
+    {
+        $response = $this->manticoreSearch->table($index)->describe();
+
+        return ! (is_array($response) && isset($response['error']));
+    }
+
+    private function tripBreakerOnPermanentError(string $index, \Throwable $e): bool
+    {
+        if (! $this->indexBreaker()->enabled() || ! SearchIndexBreaker::isPermanentSchemaError($e)) {
+            return false;
+        }
+
+        $this->indexBreaker()->trip($index, $e);
+
+        return true;
     }
 
     /**
@@ -236,6 +297,7 @@ class ManticoreSearchDriver implements SearchDriverInterface
 
         $indexName = $this->config['indexes']['releases'];
         $releaseId = (int) $parameters['id'];
+        $this->lastReleaseWriteTrippedBreaker = false;
 
         for ($attempt = 0; $attempt < 2; $attempt++) {
             try {
@@ -244,6 +306,12 @@ class ManticoreSearchDriver implements SearchDriverInterface
 
                 return true;
             } catch (\Throwable $e) {
+                if ($this->tripBreakerOnPermanentError((string) $indexName, $e)) {
+                    $this->lastReleaseWriteTrippedBreaker = true;
+
+                    return false;
+                }
+
                 $isResponse = $e instanceof ResponseException;
                 $isManticoreRuntime = $e instanceof RuntimeException;
 
@@ -356,10 +424,17 @@ class ManticoreSearchDriver implements SearchDriverInterface
             return;
         }
 
+        if ($this->skipReleaseIndexWrite()) {
+            return;
+        }
+
         try {
             $this->manticoreSearch->table($this->config['indexes']['releases'])
                 ->deleteDocument($id);
         } catch (ResponseException $e) {
+            if ($this->tripBreakerOnPermanentError((string) $this->config['indexes']['releases'], $e)) {
+                return;
+            }
             Log::error('ManticoreSearch deleteRelease error: '.$e->getMessage(), [
                 'id' => $id,
             ]);
@@ -484,6 +559,10 @@ class ManticoreSearchDriver implements SearchDriverInterface
             return;
         }
 
+        if ($this->skipReleaseIndexWrite()) {
+            return;
+        }
+
         try {
             if ($identifiers['i'] === false || empty($identifiers['i'])) {
                 $release = Release::query()->where('guid', $identifiers['g'])->first(['id']);
@@ -499,6 +578,9 @@ class ManticoreSearchDriver implements SearchDriverInterface
                 ]);
             }
         } catch (ResponseException $e) {
+            if ($this->tripBreakerOnPermanentError((string) $this->config['indexes']['releases'], $e)) {
+                return;
+            }
             Log::error('ManticoreSearch deleteRelease error: '.$e->getMessage(), [
                 'guid' => $identifiers['g'],
                 'id' => $identifiers['i'] ?? null,
@@ -697,6 +779,11 @@ class ManticoreSearchDriver implements SearchDriverInterface
         if (empty($releaseID)) {
             Log::warning('ManticoreSearch: Cannot update release without ID');
 
+            return;
+        }
+
+        // Skip the release join too: queued ReindexReleaseJobs drain cheaply.
+        if ($this->skipReleaseIndexWrite()) {
             return;
         }
 

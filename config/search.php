@@ -106,4 +106,26 @@ return [
 
     ],
 
+    /*
+    |--------------------------------------------------------------------------
+    | Missing-table circuit breaker
+    |--------------------------------------------------------------------------
+    |
+    | When the search engine reports a table as absent / unknown (a permanent
+    | schema error, not a timeout), release writes to that table are skipped
+    | fleet-wide for ttl_seconds, then one caller re-probes it. Releases
+    | written while it is open are not indexed: after recreating the table run
+    | `php artisan nntmux:populate --manticore --releases`.
+    |
+    */
+    'breaker' => [
+        // Blank (an envsubst'd unset var) means the default, not "off".
+        'enabled' => is_bool(env('NNTMUX_SEARCH_BREAKER_ENABLED'))
+            ? env('NNTMUX_SEARCH_BREAKER_ENABLED')
+            : (trim((string) env('NNTMUX_SEARCH_BREAKER_ENABLED', '')) === ''
+                ? true
+                : (filter_var(env('NNTMUX_SEARCH_BREAKER_ENABLED'), FILTER_VALIDATE_BOOL, FILTER_NULL_ON_FAILURE) ?? true)),
+        'ttl_seconds' => filter_var(env('NNTMUX_SEARCH_BREAKER_TTL_SECONDS'), FILTER_VALIDATE_INT, ['options' => ['default' => 300, 'min_range' => 10]]),
+    ],
+
 ];
