@@ -271,6 +271,21 @@ return [
                 explode(',', (string) env('NNTMUX_BACKFILL_WINDOW_PAUSED_GROUPS', ''))
             ))),
             'collections_low' => max(0, (int) env('NNTMUX_BACKFILL_WINDOW_COLLECTIONS_LOW', 0)),
+            // The open window pauses only when backfill can use it (a permit
+            // in flight or a non-empty candidate pool outside the paused
+            // groups); the orchestrator publishes that per cycle and the
+            // binaries lane pauses only on a fresh signal. Blank or anything
+            // but false/0/off/no means on; false = clock-only rollback.
+            'require_target' => (static fn (mixed $value): bool => is_bool($value)
+                ? $value
+                : ! in_array(strtolower(trim((string) $value)), ['false', '0', 'off', 'no'], true))(env('NNTMUX_BACKFILL_WINDOW_REQUIRE_TARGET', true)),
+            // Once on, hold the pause this long unless the pool is empty for
+            // release_empty_cycles consecutive orchestrator cycles.
+            'min_pause_seconds' => max(0, filter_var(env('NNTMUX_BACKFILL_WINDOW_MIN_PAUSE_SECONDS'), FILTER_VALIDATE_INT, ['options' => ['default' => 600]])),
+            'release_empty_cycles' => max(1, filter_var(env('NNTMUX_BACKFILL_WINDOW_RELEASE_EMPTY_CYCLES'), FILTER_VALIDATE_INT, ['options' => ['default' => 5]])),
+            // Lifetime of the published pause signal; a stale signal means no
+            // pause.
+            'signal_ttl_seconds' => max(30, filter_var(env('NNTMUX_BACKFILL_WINDOW_SIGNAL_TTL_SECONDS'), FILTER_VALIDATE_INT, ['options' => ['default' => 180]])),
         ],
         // Forward-only groups (comma separated, any case). They are never
         // counted as unfetched and never the backfill target, at any hour,

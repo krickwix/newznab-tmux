@@ -6,6 +6,7 @@ namespace App\Services\Runners;
 
 use App\Models\Settings;
 use App\Services\Orchestrator\BackfillWindow;
+use App\Services\Orchestrator\BackfillWindowPause;
 use Illuminate\Support\Facades\DB;
 
 class BinariesRunner extends BaseRunner
@@ -190,17 +191,30 @@ class BinariesRunner extends BaseRunner
      * Drop the groups an open backfill window pauses, so their forward fetch
      * stops for the window and backfill gets the provider and database.
      *
+     * The clock alone is not enough: the window pauses only while the
+     * orchestrator publishes a fresh pause signal, i.e. while backfill can
+     * use the room. A missing or expired signal keeps forward fetch on.
+     *
      * @param  array<int, object>  $groups
      * @return list<object>
      */
     private function withoutWindowPausedGroups(array $groups, string $nameField): array
     {
         $window = new BackfillWindow;
+        $now = time();
+        if (! $window->isOpen($now)) {
+            return array_values($groups);
+        }
+        if (! (new BackfillWindowPause)->forwardFetchPaused($now)) {
+            cli()->primary('Backfill window open: forward fetch NOT paused (no fresh orchestrator pause signal)');
+
+            return array_values($groups);
+        }
         $kept = [];
         $paused = [];
         foreach ($groups as $group) {
             $name = (string) ($group->{$nameField} ?? '');
-            if ($window->pauses($name)) {
+            if ($window->pauses($name, $now)) {
                 $paused[] = $name;
             } else {
                 $kept[] = $group;

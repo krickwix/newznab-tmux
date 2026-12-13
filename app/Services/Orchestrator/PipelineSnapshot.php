@@ -118,6 +118,12 @@ final readonly class PipelineSnapshot
         // Trailing (observed_at, levels) samples the growth is measured over.
         /** @var list<array{0: int, 1: array<string, int>}> */
         public array $backlogGrowthSamples = [],
+        // Backfill window state for BackfillWindowPause: whether the clock
+        // window is open, and the target the selector would pick outside the
+        // window groups if headroom were no constraint. Null when the
+        // snapshot was not captured by the repository: nothing is decided.
+        /** @var array{open: bool, candidate: array<string, mixed>|null}|null */
+        public ?array $backfillWindow = null,
     ) {}
 
     public function withPermitOutcome(
@@ -216,7 +222,33 @@ final readonly class PipelineSnapshot
             releaseCreatedSamples: $this->releaseCreatedSamples,
             backlogPressureGrowthPerMinute: $this->backlogPressureGrowthPerMinute,
             backlogGrowthSamples: $this->backlogGrowthSamples,
+            backfillWindow: $this->backfillWindow,
         );
+    }
+
+    /**
+     * This snapshot with the window candidate as the backfill target and the
+     * headroom and high-pressure terms lifted, i.e. what pausing the window
+     * groups would relieve. Every other gate (database, locks, supply,
+     * qualified supply, current groups) stays as observed.
+     *
+     * @param  array<string, mixed>  $candidate
+     */
+    public function withWindowCandidate(array $candidate, int $targetIneffectivePermits): self
+    {
+        return new self(...[
+            ...get_object_vars($this),
+            'highPressure' => false,
+            'providerAvailable' => true,
+            'cursorAvailable' => true,
+            'eligibleBackfillSupply' => $this->eligibleNzbs === 0,
+            'backfillGroup' => (string) ($candidate['name'] ?? ''),
+            'backfillCursor' => (int) ($candidate['cursor'] ?? 0),
+            'backfillRemainingArticles' => (int) ($candidate['remaining_articles'] ?? 0),
+            'backfillSafeQuantity' => (int) ($candidate['safe_quantity'] ?? 0),
+            'backfillTargetIneffectivePermits' => $targetIneffectivePermits,
+            'backfillTargetLockRetryDue' => (bool) ($candidate['lock_retry_due'] ?? false),
+        ]);
     }
 
     public function telemetryIsValid(): bool

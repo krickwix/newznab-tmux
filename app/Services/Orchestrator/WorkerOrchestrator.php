@@ -551,6 +551,12 @@ class WorkerOrchestrator
                 $this->store->completeBackfillDelayedAttribution((int) $delayedAttributionSettled['generation']);
             }
             $this->store->storeSnapshot($snapshot);
+            $windowPause = $snapshot->backfillWindow === null
+                ? null
+                : $this->decideBackfillWindowPause($snapshot, $state);
+            if (! $shadow && $windowPause !== null) {
+                $this->publishBackfillWindowPause($windowPause);
+            }
 
             $result = [
                 'leader' => true,
@@ -632,7 +638,10 @@ class WorkerOrchestrator
                 'eligible_nzbs' => $snapshot->eligibleNzbs,
                 'body_recovery_queue' => $snapshot->bodyRecoveryQueueBacklog,
                 'pressure' => $snapshot->highPressure ? 'high' : ($snapshot->lowPressure ? 'low' : 'neutral'),
-                'backfill_window' => (new BackfillWindow)->pausedGroups(),
+                // Groups whose forward fetch the window really pauses this
+                // cycle, and why (open by clock, pause on or off).
+                'backfill_window' => ($windowPause['active'] ?? false) ? (new BackfillWindow)->groups() : [],
+                'backfill_window_pause' => $windowPause,
                 'rates_per_minute' => $snapshot->backlogRatesPerMinute,
                 'ewma_per_minute' => $snapshot->backlogEwmaPerMinute,
                 'projection_ewma_per_minute' => $snapshot->backlogProjectionEwmaPerMinute,
@@ -687,6 +696,83 @@ class WorkerOrchestrator
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * Whether the open window pauses forward fetch this cycle. See
+     * BackfillWindowPause: an active permit outside the window, or the policy
+     * admitting the window candidate once headroom and high pressure (what
+     * the pause relieves) are lifted. The policy is a pure function of its
+     * inputs, so asking it the counterfactual changes nothing.
+     *
+     * @return array<string, mixed>
+     */
+    private function decideBackfillWindowPause(PipelineSnapshot $snapshot, ControlState $state): array
+    {
+        $pause = new BackfillWindowPause;
+        $now = time();
+        $open = (bool) ($snapshot->backfillWindow['open'] ?? false);
+        $candidate = $snapshot->backfillWindow['candidate'] ?? null;
+        $candidateGroup = is_array($candidate) ? (string) ($candidate['name'] ?? '') : '';
+        if (! $open || ! $pause->requiresTarget()) {
+            return [...$pause->decide($open, false, false, $pause->previous(), $now), 'candidate' => $candidateGroup];
+        }
+        $permitActive = $this->windowPermitActive((new BackfillWindow)->groups());
+        $admissible = false;
+        if ($candidateGroup !== '') {
+            $counterfactual = $snapshot->withWindowCandidate(
+                $candidate,
+                (int) ($state->ineffectiveBackfillPermitsByTarget[$candidateGroup] ?? 0),
+            );
+            $admissible = $this->policy->decide($counterfactual, $state, $now)->backfillPermitted;
+        }
+
+        return [...$pause->decide(true, $permitActive, $admissible, $pause->previous(), $now), 'candidate' => $candidateGroup];
+    }
+
+    /**
+     * A permit granted and neither completed nor failed, on a group outside
+     * the window. The applier zeroes orchestrator_bf_permit when admission
+     * closes, and a finished permit awaiting delayed attribution is completed,
+     * so neither counts.
+     *
+     * @param  list<string>  $windowGroups  lower-cased
+     */
+    private function windowPermitActive(array $windowGroups): bool
+    {
+        try {
+            $settings = Settings::query()
+                ->whereIn('name', ['orchestrator_bf_permit', 'orchestrator_bf_completed', 'orchestrator_bf_failed', 'orchestrator_bf_group'])
+                ->pluck('value', 'name');
+        } catch (Throwable) {
+            return false;
+        }
+        $permit = (int) ($settings['orchestrator_bf_permit'] ?? 0);
+        $group = strtolower(trim((string) ($settings['orchestrator_bf_group'] ?? '')));
+
+        return $permit > 0
+            && $group !== ''
+            && ! in_array($group, $windowGroups, true)
+            && (int) ($settings['orchestrator_bf_completed'] ?? 0) !== $permit
+            && (int) ($settings['orchestrator_bf_failed'] ?? 0) !== $permit;
+    }
+
+    /**
+     * A failed publish only costs the pause: the binaries lane treats a
+     * missing or expired signal as "no pause", so it is not worth failing the
+     * cycle closed for.
+     *
+     * @param  array<string, mixed>  $decision
+     */
+    private function publishBackfillWindowPause(array $decision): void
+    {
+        try {
+            (new BackfillWindowPause)->publish($decision, time());
+        } catch (Throwable $error) {
+            Log::warning('NNTmux worker orchestrator could not publish the backfill window pause', [
+                'error' => $error->getMessage(),
+            ]);
         }
     }
 

@@ -9,10 +9,12 @@ namespace App\Services\Orchestrator;
  *
  * Busy obfuscated groups (boneless, aviation) keep forward fetch, the
  * collection backlog and the database too busy for the orchestrator ever to
- * admit backfill. During a window their forward fetch pauses, so the
+ * admit backfill. During a window their forward fetch may pause, and then the
  * orchestrator stops counting them as unfetched, never picks them as the
- * backfill target, and may use a window-specific collections low mark. Outside
- * a window nothing changes.
+ * backfill target, and may use a window-specific collections low mark. This
+ * class is the clock only; BackfillWindowPause decides whether an open window
+ * really pauses (only when backfill can use it). Outside a window nothing
+ * changes.
  *
  * The schedule is a comma list of UTC "HH:MM-HH:MM" ranges; a range whose end
  * is before its start wraps past midnight. Malformed ranges are ignored.
@@ -60,7 +62,18 @@ final readonly class BackfillWindow
     }
 
     /**
-     * Groups whose forward fetch is paused right now; empty outside a window.
+     * The window's configured groups, whatever the clock.
+     *
+     * @return list<string>
+     */
+    public function groups(): array
+    {
+        return $this->pausedGroups;
+    }
+
+    /**
+     * Groups the clock window covers right now; empty outside a window.
+     * Whether their forward fetch really pauses is BackfillWindowPause's call.
      *
      * @return list<string>
      */

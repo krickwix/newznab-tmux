@@ -255,8 +255,15 @@ class PipelineSnapshotRepository
         // Configured forward-only groups are left out at every hour: they keep
         // their forward fetch but must not hold current_groups false or become
         // the backfill target.
+        //
+        // The orchestrator's view keeps the clock: inside the window it reads
+        // the pipeline as if the window groups were paused, which is the
+        // question it must answer (could backfill be admitted with them
+        // paused?). Whether the binaries lane really pauses them is decided
+        // from that answer by the orchestrator (BackfillWindowPause).
+        $windowGroups = $this->window->pausedGroups();
         $pausedGroups = self::backfillExcludedGroups(
-            $this->window->pausedGroups(),
+            $windowGroups,
             (array) config('nntmux.orchestrator.backfill_ignore_forward_groups', []),
         );
         $pausedClause = $pausedGroups === []
@@ -458,8 +465,9 @@ class PipelineSnapshotRepository
             'nzbs' => $backlogs['nzbs'],
         ];
         $freeRun = $profileOverride?->isFreeRunFamily() === true;
+        $rawBackfillCandidates = self::withoutGroups($this->backfillCandidates(), $pausedGroups);
         $safeBackfillCandidates = $this->safeBackfillCandidates(
-            self::withoutGroups($this->backfillCandidates(), $pausedGroups),
+            $rawBackfillCandidates,
             $capacityBacklogs,
             $freeRun,
         );
@@ -473,6 +481,10 @@ class PipelineSnapshotRepository
             $safeBackfillCandidates,
             $this->state->permitObservation(),
         );
+        $backfillWindow = $windowGroups === [] ? ['open' => false, 'candidate' => null] : [
+            'open' => true,
+            'candidate' => $this->windowBackfillCandidate($rawBackfillCandidates, $yieldHistory, $controlState),
+        ];
         $backfillGroup = (string) ($backfillTarget['name'] ?? '');
         $targetHistory = $yieldHistory[$backfillGroup] ?? null;
         $historyIsRecent = is_array($targetHistory)
@@ -592,6 +604,30 @@ class PipelineSnapshotRepository
             releaseCreatedSamples: $releaseCreatedSamples,
             backlogPressureGrowthPerMinute: $pressure['planner_growth'],
             backlogGrowthSamples: $pressure['growth_samples'],
+            backfillWindow: $backfillWindow,
+        );
+    }
+
+    /**
+     * The target the selector would pick if backlog headroom were no
+     * constraint: the same selector and eligibility (yield history, locks,
+     * pending attribution), only the safe quantity is lifted to the maximum
+     * permit. Headroom is what pausing the window groups frees, so it must
+     * not decide whether to pause them.
+     *
+     * @param  list<array{name: string, cursor: int, cursor_postdate: string, remaining_articles: int}>  $candidates
+     * @param  array<string, array{attempts: int, ewma_nzbs_per_10k: float, last_attempt_at: int, last_effective_at: int, last_cursor_delta: int}>  $history
+     * @return array{name: string, cursor: int, cursor_postdate: string, remaining_articles: int, safe_quantity: int, lock_retry_due?: bool}|null
+     */
+    private function windowBackfillCandidate(array $candidates, array $history, ControlState $state): ?array
+    {
+        $quantity = max(10_000, (int) config('nntmux.orchestrator.backfill_max_quantity', 200_000));
+
+        return $this->selectBackfillTarget(
+            array_map(static fn (array $candidate): array => [...$candidate, 'safe_quantity' => $quantity], $candidates),
+            $history,
+            $state,
+            time(),
         );
     }
 
