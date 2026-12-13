@@ -8,6 +8,8 @@ use App\Models\Settings;
 use App\Services\Nzb\NzbBacklogCreationService;
 use App\Services\Orchestrator\BackfillWindow;
 use App\Services\Orchestrator\BackfillWindowPause;
+use App\Services\Orchestrator\ControlProfile;
+use App\Services\Orchestrator\ControlState;
 use App\Services\Orchestrator\PipelineSnapshot;
 use App\Services\Orchestrator\PipelineSnapshotRepository;
 use App\Services\Orchestrator\PrometheusSafetySignalProvider;
@@ -28,6 +30,14 @@ final class BackfillWindowPauseTest extends TestCase
 {
     private const int NOW = 1_765_591_200;
 
+    private const array HDTV = [
+        'name' => 'alt.binaries.hdtv.x264',
+        'cursor' => 5_000_000,
+        'cursor_postdate' => '2026-01-01 00:00:00',
+        'remaining_articles' => 4_000_000,
+        'safe_quantity' => 200_000,
+    ];
+
     protected function tearDown(): void
     {
         Mockery::close();
@@ -36,28 +46,28 @@ final class BackfillWindowPauseTest extends TestCase
 
     public function test_open_window_without_a_target_does_not_pause(): void
     {
-        $decision = $this->pause()->decide(true, 0, false, null, self::NOW);
+        $decision = $this->pause()->decide(true, false, false, null, self::NOW);
 
         self::assertTrue($decision['open']);
         self::assertFalse($decision['active']);
-        self::assertSame('no_backfill_candidates', $decision['reason']);
+        self::assertSame('backfill_not_admissible', $decision['reason']);
     }
 
-    public function test_open_window_with_candidates_or_a_permit_pauses(): void
+    public function test_open_window_with_an_admissible_target_or_an_active_permit_pauses(): void
     {
-        $candidates = $this->pause()->decide(true, 3, false, null, self::NOW);
-        self::assertTrue($candidates['active']);
-        self::assertSame('backfill_candidates_available', $candidates['reason']);
-        self::assertSame(self::NOW, $candidates['since']);
+        $admissible = $this->pause()->decide(true, false, true, null, self::NOW);
+        self::assertTrue($admissible['active']);
+        self::assertSame('backfill_admissible', $admissible['reason']);
+        self::assertSame(self::NOW, $admissible['since']);
 
-        $permit = $this->pause()->decide(true, 0, true, null, self::NOW);
+        $permit = $this->pause()->decide(true, true, false, null, self::NOW);
         self::assertTrue($permit['active']);
         self::assertSame('backfill_permit_active', $permit['reason']);
     }
 
     public function test_closed_window_never_pauses(): void
     {
-        $decision = $this->pause()->decide(false, 5, true, ['active' => true, 'since' => self::NOW - 60, 'updated_at' => self::NOW - 20], self::NOW);
+        $decision = $this->pause()->decide(false, true, true, ['active' => true, 'since' => self::NOW - 60, 'updated_at' => self::NOW - 20], self::NOW);
 
         self::assertFalse($decision['open']);
         self::assertFalse($decision['active']);
@@ -66,22 +76,22 @@ final class BackfillWindowPauseTest extends TestCase
 
     public function test_rollback_switch_pauses_on_the_clock_alone(): void
     {
-        $decision = (new BackfillWindowPause(requireTarget: false))->decide(true, 0, false, null, self::NOW);
+        $decision = (new BackfillWindowPause(requireTarget: false))->decide(true, false, false, null, self::NOW);
 
         self::assertTrue($decision['active']);
         self::assertSame('clock_only', $decision['reason']);
     }
 
-    public function test_pause_is_held_for_the_minimum_unless_the_pool_stays_empty(): void
+    public function test_pause_is_held_for_the_minimum_unless_backfill_stays_inadmissible(): void
     {
         $pause = $this->pause();
-        $state = $pause->decide(true, 1, false, null, self::NOW);
+        $state = $pause->decide(true, false, true, null, self::NOW);
         $since = $state['since'];
 
         // Pool empties 2 min in: held, the streak counts.
         $now = self::NOW + 120;
         for ($cycle = 1; $cycle <= 2; $cycle++) {
-            $state = $pause->decide(true, 0, false, $state, $now);
+            $state = $pause->decide(true, false, false, $state, $now);
             self::assertTrue($state['active']);
             self::assertSame('hold_min_pause', $state['reason']);
             self::assertSame($cycle, $state['empty_streak']);
@@ -89,19 +99,19 @@ final class BackfillWindowPauseTest extends TestCase
             $now += 24;
         }
         // The third consecutive empty cycle releases it early.
-        $state = $pause->decide(true, 0, false, $state, $now);
+        $state = $pause->decide(true, false, false, $state, $now);
         self::assertFalse($state['active']);
-        self::assertSame('no_backfill_candidates_released', $state['reason']);
+        self::assertSame('backfill_not_admissible_released', $state['reason']);
 
         // A candidate resets the streak; past the minimum one empty cycle releases.
-        $state = $pause->decide(true, 1, false, $state, self::NOW + 200);
+        $state = $pause->decide(true, false, true, $state, self::NOW + 200);
         for ($now = self::NOW + 224; $now <= self::NOW + 800; $now += 24) {
-            $state = $pause->decide(true, $now === self::NOW + 224 ? 0 : 1, false, $state, $now);
+            $state = $pause->decide(true, false, $now !== self::NOW + 224, $state, $now);
         }
         self::assertTrue($state['active']);
         self::assertSame(0, $state['empty_streak']);
         self::assertSame(self::NOW + 200, $state['since']);
-        $state = $pause->decide(true, 0, false, $state, $now);
+        $state = $pause->decide(true, false, false, $state, $now);
         self::assertFalse($state['active']);
     }
 
@@ -109,10 +119,10 @@ final class BackfillWindowPauseTest extends TestCase
     {
         $stale = ['active' => true, 'since' => self::NOW - 100, 'empty_streak' => 0, 'updated_at' => self::NOW - 1_000];
 
-        $decision = $this->pause()->decide(true, 0, false, $stale, self::NOW);
+        $decision = $this->pause()->decide(true, false, false, $stale, self::NOW);
 
         self::assertFalse($decision['active']);
-        self::assertSame('no_backfill_candidates', $decision['reason']);
+        self::assertSame('backfill_not_admissible', $decision['reason']);
     }
 
     public function test_binaries_lane_pauses_only_on_a_fresh_published_signal(): void
@@ -123,7 +133,7 @@ final class BackfillWindowPauseTest extends TestCase
         // No signal ever published (orchestrator down): no pause.
         self::assertFalse($pause->forwardFetchPaused(self::NOW));
 
-        $pause->publish($pause->decide(true, 1, false, null, self::NOW), self::NOW);
+        $pause->publish($pause->decide(true, false, true, null, self::NOW), self::NOW);
         $this->forgetSettings();
         self::assertTrue($pause->forwardFetchPaused(self::NOW + 30));
         // Stale: the orchestrator stopped refreshing it.
@@ -131,7 +141,7 @@ final class BackfillWindowPauseTest extends TestCase
         // An expiry no orchestrator cycle would write is not trusted.
         self::assertFalse($pause->forwardFetchPaused(self::NOW - 1_000));
 
-        $pause->publish($pause->decide(true, 0, false, null, self::NOW + 30), self::NOW + 30);
+        $pause->publish($pause->decide(true, false, false, null, self::NOW + 30), self::NOW + 30);
         $this->forgetSettings();
         self::assertFalse($pause->forwardFetchPaused(self::NOW + 31));
         self::assertSame('0', (string) DB::table('settings')->where('name', BackfillWindowPause::SETTING)->value('value'));
@@ -145,36 +155,108 @@ final class BackfillWindowPauseTest extends TestCase
         $pause = $this->pause();
         $now = time();
 
-        $pause->publish($pause->decide(true, 1, false, null, $now - 24), $now - 24);
-        $decision = $pause->decide(true, 0, false, $pause->previous(), $now);
+        $pause->publish($pause->decide(true, false, true, null, $now - 24), $now - 24);
+        $decision = $pause->decide(true, false, false, $pause->previous(), $now);
 
         self::assertTrue($decision['active']);
         self::assertSame('hold_min_pause', $decision['reason']);
     }
 
-    public function test_snapshot_decision_ignores_the_window_groups_as_candidates_and_permits(): void
+    public function test_window_candidate_ignores_headroom_and_window_groups_but_not_pending_attribution(): void
     {
-        config(['nntmux.orchestrator.backfill_ignore_forward_groups' => ['alt.binaries.ignored']]);
-        Cache::store('array')->flush();
         $window = new BackfillWindow('00:00-24:00', ['alt.binaries.boneless'], 500_000);
+        $candidates = [
+            ['name' => 'alt.binaries.hdtv.x264', 'cursor' => 5_000_000, 'cursor_postdate' => '2026-01-01 00:00:00', 'remaining_articles' => 4_000_000],
+        ];
 
-        $windowGroupsOnly = $this->decideWithCandidates($window, ['alt.binaries.Boneless', 'alt.binaries.ignored'], null, []);
-        self::assertFalse($windowGroupsOnly['active']);
-        self::assertSame(0, $windowGroupsOnly['candidates']);
+        $free = $this->windowCandidate($window, $candidates, []);
+        self::assertSame('alt.binaries.hdtv.x264', $free['name'] ?? null);
+        self::assertSame(200_000, $free['safe_quantity'] ?? null, 'headroom is lifted to the maximum permit');
 
-        $other = $this->decideWithCandidates($window, ['alt.binaries.boneless', 'alt.binaries.teevee'], null, []);
-        self::assertTrue($other['active']);
-        self::assertSame(1, $other['candidates']);
+        // Logged 2026-12-13 shape 1: a finished hdtv.x264 permit waiting for
+        // delayed attribution. The selector picks nothing, so no candidate.
+        self::assertNull($this->windowCandidate($window, $candidates, ['alt.binaries.hdtv.x264']));
+    }
 
-        $permitOnWindowGroup = $this->decideWithCandidates($window, [], ['backfill_group' => 'alt.binaries.boneless'], ['alt.binaries.boneless']);
-        self::assertFalse($permitOnWindowGroup['active']);
+    public function test_logged_shape_pending_attribution_without_target_does_not_pause(): void
+    {
+        // 55 cycles 02:00-03:30: [low_pressure_sample, backfill_provider_unavailable,
+        // adaptive_backfill_attribution], pending_groups=[hdtv.x264], permit 0.
+        $snapshot = new PipelineSnapshot(1, 2, 3, 0, 0, lowPressure: true, providerAvailable: false, cursorAvailable: false, backfillWindow: ['open' => true, 'candidate' => null]);
 
-        $permitElsewhere = $this->decideWithCandidates($window, [], ['backfill_group' => 'alt.binaries.teevee'], []);
-        self::assertTrue($permitElsewhere['active']);
-        self::assertSame('backfill_permit_active', $permitElsewhere['reason']);
+        $result = $this->runOrchestrator($snapshot, ['orchestrator_bf_permit' => '0', 'orchestrator_bf_completed' => '41', 'orchestrator_bf_group' => 'alt.binaries.hdtv.x264']);
 
-        $pendingAttribution = $this->decideWithCandidates($window, [], null, ['alt.binaries.teevee']);
-        self::assertTrue($pendingAttribution['active']);
+        self::assertContains('backfill_provider_unavailable', $result['reasons']);
+        self::assertFalse($result['backfill_window_pause']['active']);
+        self::assertSame('backfill_not_admissible', $result['backfill_window_pause']['reason']);
+        self::assertSame([], $result['backfill_window']);
+        self::assertFalse((new BackfillWindowPause)->forwardFetchPaused(time()));
+    }
+
+    public function test_logged_shape_no_eligible_supply_with_headroom_does_not_pause(): void
+    {
+        // 33 cycles: [low_pressure_sample, backfill_no_eligible_supply,
+        // adaptive_backfill_idle], target hdtv.x264, yield 0.025/10k,
+        // safe_quantity 460000: headroom is not the blocker.
+        $snapshot = new PipelineSnapshot(
+            1, 2, 3, 0, 0,
+            lowPressure: true,
+            eligibleBackfillSupply: false,
+            eligibleNzbs: 120,
+            backfillGroup: 'alt.binaries.hdtv.x264',
+            backfillCursor: 5_000_000,
+            backfillYieldNzbsPer10k: 0.025,
+            backfillRemainingArticles: 4_000_000,
+            backfillSafeQuantity: 460_000,
+            backfillWindow: ['open' => true, 'candidate' => self::HDTV],
+        );
+
+        $result = $this->runOrchestrator($snapshot, ['orchestrator_bf_permit' => '0']);
+
+        self::assertContains('backfill_no_eligible_supply', $result['reasons']);
+        self::assertFalse($result['backfill_window_pause']['admissible']);
+        self::assertFalse($result['backfill_window_pause']['active']);
+        self::assertSame('alt.binaries.hdtv.x264', $result['backfill_window_pause']['candidate']);
+    }
+
+    public function test_qualified_candidate_blocked_only_by_headroom_pauses(): void
+    {
+        // Same target, nothing left to make into NZBs, but no headroom for
+        // any permit, so no target this cycle: the pause is what would admit it.
+        $snapshot = new PipelineSnapshot(
+            1, 2, 3, 0, 0,
+            lowPressure: true,
+            providerAvailable: false,
+            cursorAvailable: false,
+            eligibleNzbs: 0,
+            backfillSafeQuantity: 0,
+            backfillWindow: ['open' => true, 'candidate' => self::HDTV],
+        );
+
+        $result = $this->runOrchestrator($snapshot, ['orchestrator_bf_permit' => '0']);
+
+        self::assertFalse($result['backfill_permitted']);
+        self::assertTrue($result['backfill_window_pause']['admissible']);
+        self::assertTrue($result['backfill_window_pause']['active']);
+        self::assertSame('backfill_admissible', $result['backfill_window_pause']['reason']);
+        self::assertSame(['alt.binaries.boneless'], $result['backfill_window']);
+        $this->forgetSettings();
+        self::assertTrue((new BackfillWindowPause)->forwardFetchPaused(time()));
+    }
+
+    public function test_only_an_unfinished_permit_outside_the_window_holds_the_pause(): void
+    {
+        $blocked = new PipelineSnapshot(1, 2, 3, 0, 0, lowPressure: true, providerAvailable: false, cursorAvailable: false, backfillWindow: ['open' => true, 'candidate' => null]);
+
+        $running = $this->runOrchestrator($blocked, ['orchestrator_bf_permit' => '42', 'orchestrator_bf_claimed' => '42', 'orchestrator_bf_completed' => '41', 'orchestrator_bf_group' => 'alt.binaries.hdtv.x264']);
+        self::assertTrue($running['backfill_window_pause']['permit_active']);
+        self::assertTrue($running['backfill_window_pause']['active']);
+
+        $completed = $this->runOrchestrator($blocked, ['orchestrator_bf_permit' => '42', 'orchestrator_bf_completed' => '42', 'orchestrator_bf_group' => 'alt.binaries.hdtv.x264']);
+        self::assertFalse($completed['backfill_window_pause']['permit_active']);
+
+        $windowGroup = $this->runOrchestrator($blocked, ['orchestrator_bf_permit' => '42', 'orchestrator_bf_group' => 'alt.binaries.boneless']);
+        self::assertFalse($windowGroup['backfill_window_pause']['permit_active']);
     }
 
     public function test_binaries_runner_keeps_forward_fetch_without_a_fresh_signal(): void
@@ -205,31 +287,14 @@ final class BackfillWindowPauseTest extends TestCase
         self::assertSame(['alt.binaries.teevee'], array_column($rollback, 'name'));
     }
 
-    public function test_orchestrator_publishes_and_logs_the_decision_only_in_active_mode(): void
+    public function test_orchestrator_publishes_the_decision_only_in_active_mode(): void
     {
-        $this->useSqliteSettings();
-        config([
-            'nntmux.orchestrator.auto_backfill' => false,
-            'nntmux.orchestrator.lock_store' => 'array',
-            'nntmux.orchestrator.backfill_window.paused_groups' => ['alt.binaries.boneless'],
-        ]);
-        $decision = $this->pause()->decide(true, 0, false, null, time());
-        $snapshot = new PipelineSnapshot(1, 2, 3, 0, 0, backfillWindowPause: [...$decision, 'active' => true, 'reason' => 'backfill_candidates_available']);
-        $snapshots = Mockery::mock(PipelineSnapshotRepository::class);
-        $snapshots->shouldReceive('capture')->twice()->andReturn($snapshot);
-        $applier = Mockery::mock(WorkerProfileApplier::class);
-        $applier->shouldReceive('apply')->once()->andReturn(8);
-        $orchestrator = new WorkerOrchestrator($snapshots, new WorkerControlPolicy, new WorkerControlStateStore, $applier);
+        $snapshot = new PipelineSnapshot(1, 2, 3, 0, 0, lowPressure: true, providerAvailable: false, cursorAvailable: false, backfillSafeQuantity: 0, backfillWindow: ['open' => true, 'candidate' => self::HDTV]);
 
-        $shadow = $orchestrator->runOnce(true);
+        $shadow = $this->runOrchestrator($snapshot, [], true);
+        self::assertTrue($shadow['backfill_window_pause']['active']);
         self::assertNull(DB::table('settings')->where('name', BackfillWindowPause::SETTING)->value('value'));
-        self::assertSame(['alt.binaries.boneless'], $shadow['backfill_window']);
-
-        $active = $orchestrator->runOnce(false);
-        $this->forgetSettings();
-        self::assertTrue((new BackfillWindowPause)->forwardFetchPaused(time()));
-        self::assertSame('backfill_candidates_available', $active['backfill_window_pause']['reason']);
-        self::assertTrue((new BackfillWindowPause)->previous()['active'] ?? false);
+        self::assertNull((new BackfillWindowPause)->previous());
     }
 
     private function pause(): BackfillWindowPause
@@ -238,18 +303,46 @@ final class BackfillWindowPauseTest extends TestCase
     }
 
     /**
-     * @param  list<string>  $names
-     * @param  array<string, mixed>|null  $observation
-     * @param  list<string>  $pending
+     * @param  array<string, string>  $settings
      * @return array<string, mixed>
      */
-    private function decideWithCandidates(BackfillWindow $window, array $names, ?array $observation, array $pending): array
+    private function runOrchestrator(PipelineSnapshot $snapshot, array $settings, bool $shadow = false): array
     {
-        config(['nntmux.orchestrator.state_store' => 'array']);
-        $state = Mockery::mock(WorkerControlStateStore::class);
-        $state->shouldReceive('permitObservation')->andReturn($observation);
+        $this->useSqliteSettings();
+        config([
+            'nntmux.orchestrator.auto_backfill' => false,
+            'nntmux.orchestrator.lock_store' => 'array',
+            'nntmux.orchestrator.backfill_window.paused_groups' => ['alt.binaries.boneless'],
+            'nntmux.orchestrator.backfill_window.require_target' => true,
+        ]);
+        foreach ($settings as $name => $value) {
+            DB::table('settings')->insert(['name' => $name, 'value' => $value]);
+        }
+        $this->forgetSettings();
+        $store = new WorkerControlStateStore;
+        $store->storeState(new ControlState(profile: ControlProfile::Fill));
+        $snapshots = Mockery::mock(PipelineSnapshotRepository::class);
+        $snapshots->shouldReceive('capture')->andReturn($snapshot);
+        $applier = Mockery::mock(WorkerProfileApplier::class);
+        $applier->shouldReceive('apply')->andReturn(8);
+
+        return (new WorkerOrchestrator($snapshots, new WorkerControlPolicy, $store, $applier))->runOnce($shadow);
+    }
+
+    /**
+     * @param  list<array{name: string, cursor: int, cursor_postdate: string, remaining_articles: int}>  $candidates
+     * @param  list<string>  $pending
+     * @return array<string, mixed>|null
+     */
+    private function windowCandidate(BackfillWindow $window, array $candidates, array $pending): ?array
+    {
+        config(['nntmux.orchestrator.backfill_max_quantity' => 200_000]);
+        $state = Mockery::mock(WorkerControlStateStore::class)->shouldIgnoreMissing();
         $state->shouldReceive('pendingBackfillDelayedAttributionGroups')->andReturn($pending);
-        $repository = Mockery::mock(PipelineSnapshotRepository::class.'[backfillCandidates]', [
+        $state->shouldReceive('backfillContextRepeat')->andReturn(null);
+        $state->shouldReceive('backfillDelayedAttributionExpectedCursorPostdate')->andReturn(null);
+        $state->shouldReceive('backfillDelayedAttributionCanContinue')->andReturn(false);
+        $repository = new PipelineSnapshotRepository(
             new PrometheusSafetySignalProvider,
             app(NzbBacklogCreationService::class),
             null,
@@ -257,17 +350,10 @@ final class BackfillWindowPauseTest extends TestCase
             null,
             null,
             $window,
-            $this->pause(),
-        ]);
-        $repository->shouldReceive('backfillCandidates')->andReturn(array_map(
-            static fn (string $name): array => ['name' => $name, 'cursor' => 1, 'cursor_postdate' => '2026-01-01 00:00:00', 'remaining_articles' => 50_000],
-            $names,
-        ));
-        $candidates = null;
-        $decide = new ReflectionMethod(PipelineSnapshotRepository::class, 'decideWindowPause');
-        $args = [&$candidates];
+        );
+        $method = new ReflectionMethod(PipelineSnapshotRepository::class, 'windowBackfillCandidate');
 
-        return $decide->invokeArgs($repository, $args);
+        return $method->invoke($repository, $candidates, [], new ControlState(profile: ControlProfile::Fill));
     }
 
     private function useSqliteSettings(): void

@@ -13,11 +13,19 @@ use Throwable;
  *
  * The clock only opens the window. The pause itself costs the paused groups
  * (boneless is the main release source) their forward ingest, so it is worth
- * paying only when backfill can use the room: a backfill permit is in flight
- * or pending attribution, or the backfill candidate pool outside the paused
- * groups is not empty. On 2026-12-13 02:00-06:00 there was no target all
- * night (backfill_provider_unavailable) and boneless lost 4 h of ingest for
- * nothing.
+ * paying only when backfill can actually be admitted:
+ *
+ * - a backfill permit is active (granted, not yet completed or failed) on a
+ *   group outside the window; a finished permit waiting for its delayed
+ *   yield attribution does not count, or
+ * - the policy would admit backfill for the window candidate (the selector's
+ *   pick outside the window groups) once the terms the pause relieves are
+ *   lifted: backlog headroom and high pressure. Every other gate (eligible
+ *   supply, qualified supply, locks, database, current groups) still applies.
+ *
+ * On 2026-12-13 02:00-06:00 neither held all night (pending attribution of a
+ * finished hdtv.x264 permit, then backfill_no_eligible_supply) and boneless
+ * lost 4 h of ingest for nothing.
  *
  * The orchestrator decides once per cycle and publishes the result as the
  * setting orchestrator_bf_window_pause_until (an expiry timestamp; 0 = no
@@ -26,8 +34,8 @@ use Throwable;
  * pause: forward fetch is the lane's normal job and losing it is the costly
  * failure, while a missed backfill window only delays old content.
  *
- * Once on, the pause is held for min_pause_seconds unless the pool stays
- * empty for release_empty_cycles consecutive cycles, so a pool that blinks
+ * Once on, the pause is held for min_pause_seconds unless backfill stays
+ * inadmissible for release_empty_cycles consecutive cycles, so a gate that blinks
  * does not flap the forward fetch on and off.
  *
  * require_target = false is the rollback: the clock alone pauses, as before.
@@ -52,9 +60,9 @@ final class BackfillWindowPause
 
     /**
      * @param  array{active?: bool, since?: int, empty_streak?: int, updated_at?: int}|null  $previous
-     * @return array{open: bool, active: bool, reason: string, since: int, empty_streak: int, candidates: int, permit_active: bool, updated_at: int}
+     * @return array{open: bool, active: bool, reason: string, since: int, empty_streak: int, permit_active: bool, admissible: bool, updated_at: int}
      */
-    public function decide(bool $open, int $candidates, bool $permitActive, ?array $previous, int $now): array
+    public function decide(bool $open, bool $permitActive, bool $admissible, ?array $previous, int $now): array
     {
         $decision = [
             'open' => $open,
@@ -62,8 +70,8 @@ final class BackfillWindowPause
             'reason' => 'window_closed',
             'since' => 0,
             'empty_streak' => 0,
-            'candidates' => max(0, $candidates),
             'permit_active' => $permitActive,
+            'admissible' => $admissible,
             'updated_at' => $now,
         ];
         if (! $open) {
@@ -79,23 +87,23 @@ final class BackfillWindowPause
         if (! $this->requiresTarget()) {
             return [...$decision, 'active' => true, 'reason' => 'clock_only', 'since' => $since];
         }
-        if ($permitActive || $candidates > 0) {
+        if ($permitActive || $admissible) {
             return [
                 ...$decision,
                 'active' => true,
-                'reason' => $permitActive ? 'backfill_permit_active' : 'backfill_candidates_available',
+                'reason' => $permitActive ? 'backfill_permit_active' : 'backfill_admissible',
                 'since' => $since,
             ];
         }
         if (! $wasActive) {
-            return [...$decision, 'reason' => 'no_backfill_candidates'];
+            return [...$decision, 'reason' => 'backfill_not_admissible'];
         }
         $streak = (int) ($previous['empty_streak'] ?? 0) + 1;
         if ($now - $since < $this->minPause() && $streak < $this->releaseCycles()) {
             return [...$decision, 'active' => true, 'reason' => 'hold_min_pause', 'since' => $since, 'empty_streak' => $streak];
         }
 
-        return [...$decision, 'reason' => 'no_backfill_candidates_released', 'empty_streak' => $streak];
+        return [...$decision, 'reason' => 'backfill_not_admissible_released', 'empty_streak' => $streak];
     }
 
     /** @return array<string, mixed>|null */
