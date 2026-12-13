@@ -932,6 +932,105 @@ final class NzbCreateBacklogCommandTest extends TestCase
         $this->assertSame(NzbService::NZB_NONE, (int) DB::table('releases')->where('id', 1)->value('nzbstatus'));
     }
 
+    public function test_real_releases_take_batch_slots_before_newer_tiny_ones(): void
+    {
+        $this->seedMixedBacklog();
+        $writtenIds = $this->recordWrittenIds();
+
+        $this->artisan('nntmux:nzb-create-backlog', ['--limit' => 3, '--order' => 'desc', '--sleep' => 0])
+            ->expectsOutputToContain('selected=3 scanned=3 scan_exhausted=no')
+            ->assertSuccessful();
+
+        // 3 is multi-part, 2 is a single part of 1 MiB: both real, newest
+        // first. 6 is the newest tiny release and takes the slot left over.
+        $this->assertSame([3, 2, 6], $writtenIds->ids);
+    }
+
+    public function test_real_first_keeps_ascending_order_inside_each_class(): void
+    {
+        $this->seedMixedBacklog();
+        $writtenIds = $this->recordWrittenIds();
+
+        $this->artisan('nntmux:nzb-create-backlog', ['--limit' => 3, '--order' => 'asc', '--sleep' => 0])
+            ->assertSuccessful();
+
+        $this->assertSame([2, 3, 1], $writtenIds->ids);
+    }
+
+    public function test_real_first_switched_off_restores_plain_id_order(): void
+    {
+        config(['nntmux.nzb_priority_real_first' => false]);
+        $this->seedMixedBacklog();
+        $writtenIds = $this->recordWrittenIds();
+
+        $this->artisan('nntmux:nzb-create-backlog', ['--limit' => 3, '--order' => 'desc', '--sleep' => 0])
+            ->assertSuccessful();
+
+        $this->assertSame([6, 5, 4], $writtenIds->ids);
+    }
+
+    public function test_tiny_releases_still_get_nzbs_once_no_real_release_is_pending(): void
+    {
+        $this->seedMixedBacklog();
+        $writtenIds = $this->recordWrittenIds();
+
+        $this->artisan('nntmux:nzb-create-backlog', ['--limit' => 2, '--order' => 'desc', '--loop' => true, '--sleep' => 0])
+            ->assertSuccessful();
+
+        $this->assertSame([3, 2, 6, 5, 4, 1], $writtenIds->ids);
+        $this->assertSame(0, DB::table('releases')->where('nzbstatus', NzbService::NZB_NONE)->count());
+    }
+
+    public function test_ineligible_real_release_does_not_hold_back_tiny_ones(): void
+    {
+        $this->seedRelease(1, groupId: 1, leftGuid: 'a', withParts: false);
+        $this->markReal(1, totalPart: 40, size: 4_000_000_000);
+        $this->seedRelease(2, groupId: 1, leftGuid: 'a');
+        $this->seedRelease(3, groupId: 1, leftGuid: 'a');
+        $writtenIds = $this->recordWrittenIds();
+
+        $this->artisan('nntmux:nzb-create-backlog', ['--limit' => 2, '--order' => 'desc', '--sleep' => 0])
+            ->expectsOutputToContain('selected=2 scanned=3 scan_exhausted=no')
+            ->assertSuccessful();
+
+        $this->assertSame([3, 2], $writtenIds->ids);
+    }
+
+    /**
+     * IDs 1, 4, 5, 6 are tiny (one part, 100 bytes); 2 is one part of
+     * exactly 1 MiB and 3 has 12 parts, so both are real.
+     */
+    private function seedMixedBacklog(): void
+    {
+        foreach (range(1, 6) as $id) {
+            $this->seedRelease($id, groupId: 1, leftGuid: 'a');
+        }
+        $this->markReal(2, totalPart: 1, size: 1048576);
+        $this->markReal(3, totalPart: 12, size: 900);
+    }
+
+    private function markReal(int $id, int $totalPart, int $size): void
+    {
+        DB::table('releases')->where('id', $id)->update(['totalpart' => $totalPart, 'size' => $size]);
+    }
+
+    private function recordWrittenIds(): object
+    {
+        $written = new class
+        {
+            /** @var list<int> */
+            public array $ids = [];
+        };
+        $this->bindNzbWriter(static function (Release $release) use ($written): bool {
+            $written->ids[] = (int) $release->id;
+            DB::table('releases')->where('id', $release->id)->update(['nzbstatus' => NzbService::NZB_ADDED]);
+
+            return true;
+        });
+
+        return $written;
+    }
+
     /**
      * @param  callable(Release): bool  $callback
      */

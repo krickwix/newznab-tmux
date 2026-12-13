@@ -72,6 +72,13 @@ return [
     // instead of re-running ~19 REGEXPs over the whole 4 h window every minute.
     // Blank env => default; 0 always sweeps the full window, as before.
     'removecrap_full_sweep_minutes' => filter_var(env('NNTMUX_REMOVECRAP_FULL_SWEEP_MINUTES'), FILTER_VALIDATE_INT, ['options' => ['default' => 60, 'min_range' => 0]]),
+    // Offer the NZB lane's batch slots to real releases (more than one part,
+    // or at least 1 MiB) before tiny single-part ones, keeping the lane's
+    // order inside each class. Tiny releases only wait while real ones are
+    // eligible. false restores the plain ID order. Blank env => true.
+    'nzb_priority_real_first' => in_array(env('NNTMUX_NZB_PRIORITY_REAL_FIRST'), [null, ''], true)
+        ? true
+        : (filter_var(env('NNTMUX_NZB_PRIORITY_REAL_FIRST'), FILTER_VALIDATE_BOOL, ['flags' => FILTER_NULL_ON_FAILURE]) ?? true),
     'distributed_nzb_sleep' => (int) env('NNTMUX_DISTRIBUTED_NZB_SLEEP', 60),
     'distributed_nzb_scan_cap' => (int) env('NNTMUX_DISTRIBUTED_NZB_SCAN_CAP', 10000),
     'distributed_nzb_lock_seconds' => (int) env('NNTMUX_DISTRIBUTED_NZB_LOCK_SECONDS', 7200),
