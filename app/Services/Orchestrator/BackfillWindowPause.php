@@ -28,8 +28,11 @@ use Throwable;
  * lost 4 h of ingest for nothing.
  *
  * The orchestrator decides once per cycle and publishes the result as the
- * setting orchestrator_bf_window_pause_until (an expiry timestamp; 0 = no
- * pause). The binaries lane pauses only while that expiry is in the future.
+ * setting orchestrator_bf_win_until (an expiry timestamp; 0 = no pause). The
+ * name must fit settings.name, a varchar(25) primary key: the earlier
+ * orchestrator_bf_window_pause_until (34) was truncated on insert, so every
+ * publish hit a duplicate key and the binaries lane never saw the pause.
+ * The binaries lane pauses only while that expiry is in the future.
  * A missing or expired signal (orchestrator down, failed cycles) means NO
  * pause: forward fetch is the lane's normal job and losing it is the costly
  * failure, while a missed backfill window only delays old content.
@@ -42,7 +45,7 @@ use Throwable;
  */
 final class BackfillWindowPause
 {
-    public const string SETTING = 'orchestrator_bf_window_pause_until';
+    public const string SETTING = 'orchestrator_bf_win_until';
 
     private const string STATE_KEY = 'nntmux:orchestrator:backfill-window-pause';
 

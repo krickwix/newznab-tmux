@@ -804,6 +804,106 @@ final class NzbCreateBacklogCommandTest extends TestCase
         $this->assertSame(2, DB::table('releases')->where('nzbstatus', NzbService::NZB_NONE)->count());
     }
 
+    public function test_has_eligible_candidate_stops_at_the_first_chunk_with_a_hit(): void
+    {
+        for ($id = 1; $id <= 250; $id++) {
+            $this->seedRelease($id, groupId: 1, leftGuid: 'a');
+        }
+        $service = new NzbBacklogCreationService(Mockery::mock(NzbService::class));
+
+        [$has, $queries] = $this->releaseQueries(static fn (): bool => $service->hasEligibleCandidate());
+        [$count, $countQueries] = $this->releaseQueries(static fn (): int => $service->eligibleCandidateCount());
+
+        $this->assertTrue($has);
+        $this->assertSame(250, $count);
+        // pluck + one chunk's counter-complete pre-filter + one EXISTS.
+        $this->assertCount(3, $queries);
+        $this->assertCount(1, array_filter($queries, static fn (string $sql): bool => str_contains($sql, 'exists(')));
+        // The count walks all three chunks.
+        $this->assertGreaterThanOrEqual(1 + 3 * 2, count($countQueries));
+    }
+
+    public function test_has_eligible_candidate_scans_every_chunk_when_nothing_is_eligible(): void
+    {
+        for ($id = 1; $id <= 250; $id++) {
+            $this->seedRelease($id, groupId: 1, leftGuid: 'a', withParts: false);
+        }
+        $service = new NzbBacklogCreationService(Mockery::mock(NzbService::class));
+
+        [$has, $queries] = $this->releaseQueries(static fn (): bool => $service->hasEligibleCandidate());
+
+        $this->assertFalse($has);
+        $this->assertSame(0, $service->eligibleCandidateCount());
+        // pluck + three chunks of (counter-complete pre-filter + EXISTS).
+        $this->assertCount(1 + 3 * 2, $queries);
+        $this->assertCount(3, array_filter($queries, static fn (string $sql): bool => str_contains($sql, 'exists(')));
+    }
+
+    public function test_eligible_signal_with_early_exit_off_counts_exactly_every_call_without_the_cache(): void
+    {
+        config(['nntmux.orchestrator.eligible_early_exit' => false, 'nntmux.orchestrator.state_store' => 'array']);
+        $this->seedRelease(1, groupId: 1, leftGuid: 'a');
+        $service = new NzbBacklogCreationService(Mockery::mock(NzbService::class));
+
+        [$first, $queries] = $this->releaseQueries(static fn (): int => $service->eligibleCandidateSignal());
+        $this->seedRelease(2, groupId: 1, leftGuid: 'a');
+        $second = $service->eligibleCandidateSignal();
+
+        $this->assertSame(1, $first);
+        $this->assertSame(2, $second);
+        $this->assertSame([], array_filter($queries, static fn (string $sql): bool => str_contains($sql, 'exists(')));
+        $this->assertNull(Cache::store('array')->get('nntmux:orchestrator:eligible-nzbs:10000'));
+    }
+
+    public function test_eligible_signal_caches_the_exact_count_for_the_ttl_and_follows_the_boolean(): void
+    {
+        config([
+            'nntmux.orchestrator.eligible_early_exit' => true,
+            'nntmux.orchestrator.eligible_count_ttl_seconds' => 120,
+            'nntmux.orchestrator.state_store' => 'array',
+        ]);
+        $this->seedRelease(1, groupId: 1, leftGuid: 'a');
+        $this->seedRelease(2, groupId: 1, leftGuid: 'a');
+        $service = new NzbBacklogCreationService(Mockery::mock(NzbService::class));
+
+        $this->assertSame(2, $service->eligibleCandidateSignal());
+
+        // Within the TTL the exact count is not recomputed.
+        $this->seedRelease(3, groupId: 1, leftGuid: 'a');
+        $this->travel(119)->seconds();
+        $this->assertSame(2, $service->eligibleCandidateSignal());
+
+        // After it, the count is refreshed.
+        $this->travel(2)->seconds();
+        $this->assertSame(3, $service->eligibleCandidateSignal());
+
+        // Nothing eligible: 0 at once, whatever the cache held.
+        DB::table('releases')->update(['nzbstatus' => NzbService::NZB_ADDED]);
+        $this->assertSame(0, $service->eligibleCandidateSignal());
+
+        // Eligible again within the TTL: the cached 0 does not hide it.
+        $this->seedRelease(4, groupId: 1, leftGuid: 'a');
+        $this->assertSame(1, $service->eligibleCandidateSignal());
+    }
+
+    /**
+     * @template T
+     *
+     * @param  callable(): T  $callback
+     * @return array{0: T, 1: list<string>} the result and the SQL of every query on releases
+     */
+    private function releaseQueries(callable $callback): array
+    {
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+        $result = $callback();
+        DB::disableQueryLog();
+        $all = array_map(static fn (array $q): string => $q['query'], DB::getQueryLog());
+        DB::flushQueryLog();
+
+        return [$result, array_values(array_filter($all, static fn (string $sql): bool => str_contains($sql, '"releases"')))];
+    }
+
     public function test_group_partition_switches_to_the_partition_covering_index(): void
     {
         /** @var NzbService&MockInterface $nzb */

@@ -253,6 +253,13 @@ return [
         'leader_lock_seconds' => min(600, max(120, (int) env('NNTMUX_ORCHESTRATOR_LEADER_LOCK_SECONDS', 120))),
         'lock_store' => env('NNTMUX_ORCHESTRATOR_LOCK_STORE', 'redis'),
         'state_store' => env('NNTMUX_ORCHESTRATOR_STATE_STORE', 'redis'),
+        // The snapshot's eligible-NZB figure. Every decision reads only > 0 /
+        // === 0, so it is decided by an early-exit existence scan each cycle,
+        // and the exact count (~200 queries over the 10k pending window) is
+        // refreshed for the log and the metric at most every TTL seconds,
+        // cached in state_store. false restores the exact count every cycle.
+        'eligible_early_exit' => filter_var(env('NNTMUX_ORCHESTRATOR_ELIGIBLE_EARLY_EXIT', true), FILTER_VALIDATE_BOOL),
+        'eligible_count_ttl_seconds' => max(1, (int) env('NNTMUX_ORCHESTRATOR_ELIGIBLE_COUNT_TTL_SECONDS', 120)),
         'auto_backfill' => filter_var(env('NNTMUX_ORCHESTRATOR_AUTO_BACKFILL', false), FILTER_VALIDATE_BOOL),
         'require_backfill_permit' => in_array(
             strtolower((string) env('NNTMUX_ORCHESTRATOR_REQUIRE_BACKFILL_PERMIT', 'false')),

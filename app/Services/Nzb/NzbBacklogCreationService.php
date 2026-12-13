@@ -10,14 +10,18 @@ use App\Models\Settings;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Database\Query\Builder as QueryBuilder;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Throwable;
 
 final class NzbBacklogCreationService
 {
     private const int MAX_CANDIDATE_SCAN = 10000;
 
     private const int ELIGIBILITY_CHUNK_SIZE = 100;
+
+    private const string ELIGIBLE_COUNT_CACHE_KEY = 'nntmux:orchestrator:eligible-nzbs:';
 
     /**
      * A single-part release smaller than this is "tiny" for the real-first
@@ -178,10 +182,93 @@ final class NzbBacklogCreationService
             ->all();
         $eligible = 0;
         foreach (array_chunk($pendingIds, self::ELIGIBILITY_CHUNK_SIZE) as $chunk) {
-            $eligible += $this->eligibleReleasesByIds($chunk, $completion)->count();
+            // A COUNT on the same predicate: the rows and the category tree
+            // the selector loads are not needed for a number.
+            $eligible += $this->eligibleQueryByIds($chunk, $completion)?->count() ?? 0;
         }
 
         return $eligible;
+    }
+
+    /**
+     * Whether the bounded selector has at least one actionable candidate.
+     *
+     * Same pending window and predicate as eligibleCandidateCount(), but it
+     * stops at the first chunk with an eligible row and loads no relations.
+     * With ~6.7k pending IDs the count is ~68 chunks and ~200 queries; the
+     * usual answer here costs the pluck plus two queries.
+     */
+    public function hasEligibleCandidate(int $scanCap = self::MAX_CANDIDATE_SCAN): bool
+    {
+        $scanCap = max(1, min(self::MAX_CANDIDATE_SCAN, $scanCap));
+        $completion = $this->requiredCompletionPercent();
+        $pendingIds = $this->pendingIdQuery()
+            ->orderByDesc('id')
+            ->limit($scanCap)
+            ->pluck('id')
+            ->map(static fn ($id): int => (int) $id)
+            ->all();
+        foreach (array_chunk($pendingIds, self::ELIGIBILITY_CHUNK_SIZE) as $chunk) {
+            $query = $this->eligibleQueryByIds($chunk, $completion);
+            if ($query !== null && $query->exists()) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The orchestrator snapshot's eligible-NZB figure: 0 exactly when
+     * hasEligibleCandidate() is false, otherwise the exact count cached for
+     * eligible_count_ttl_seconds (refreshed early when the cache says 0).
+     *
+     * Every decision reads only "> 0" / "=== 0", so the boolean keeps them
+     * exact every cycle; only the logged and exported number may lag by one
+     * TTL. eligible_early_exit = false restores the exact count every call.
+     */
+    public function eligibleCandidateSignal(int $scanCap = self::MAX_CANDIDATE_SCAN): int
+    {
+        if (! (bool) config('nntmux.orchestrator.eligible_early_exit', true)) {
+            return $this->eligibleCandidateCount($scanCap);
+        }
+
+        if (! $this->hasEligibleCandidate($scanCap)) {
+            $this->cacheEligibleCount($scanCap, 0);
+
+            return 0;
+        }
+
+        try {
+            $cached = Cache::store($this->signalStore())->get(self::ELIGIBLE_COUNT_CACHE_KEY.$scanCap);
+        } catch (Throwable) {
+            $cached = null;
+        }
+        if (is_int($cached) && $cached > 0) {
+            return $cached;
+        }
+
+        $count = $this->eligibleCandidateCount($scanCap);
+        $this->cacheEligibleCount($scanCap, $count);
+
+        // The rows can move between the two reads; the decision follows the
+        // boolean read first.
+        return max(1, $count);
+    }
+
+    private function cacheEligibleCount(int $scanCap, int $count): void
+    {
+        $ttl = max(1, (int) config('nntmux.orchestrator.eligible_count_ttl_seconds', 120));
+        try {
+            Cache::store($this->signalStore())->put(self::ELIGIBLE_COUNT_CACHE_KEY.$scanCap, $count, $ttl);
+        } catch (Throwable) {
+            // No cache: the next call recounts, as before this cache existed.
+        }
+    }
+
+    private function signalStore(): string
+    {
+        return (string) config('nntmux.orchestrator.state_store', 'redis');
     }
 
     /**
@@ -269,14 +356,34 @@ final class NzbBacklogCreationService
      */
     private function eligibleReleasesByIds(array $releaseIds, int $completion): EloquentCollection
     {
+        $query = $this->eligibleQueryByIds($releaseIds, $completion);
+        if ($query === null) {
+            return new EloquentCollection;
+        }
+
+        return $query
+            ->with('category.parent')
+            ->select(['id', 'guid', 'name', 'categories_id', 'groups_id', 'leftguid', 'nzbstatus'])
+            ->get();
+    }
+
+    /**
+     * The eligibility predicate over the given IDs, or null when none passes
+     * the counter-complete pre-filter.
+     *
+     * @param  list<int>  $releaseIds
+     * @return Builder<Release>|null
+     */
+    private function eligibleQueryByIds(array $releaseIds, int $completion): ?Builder
+    {
         $releaseIds = array_values(array_unique(array_map('intval', $releaseIds)));
         if ($releaseIds === []) {
-            return new EloquentCollection;
+            return null;
         }
 
         $counterCompleteIds = $this->counterCompleteReleaseIds($releaseIds, $completion);
         if ($counterCompleteIds === []) {
-            return new EloquentCollection;
+            return null;
         }
 
         $query = Release::query();
@@ -285,7 +392,6 @@ final class NzbBacklogCreationService
         }
 
         return $query
-            ->with('category.parent')
             ->whereIn('releases.id', $counterCompleteIds)
             ->where('nzbstatus', '=', NzbService::NZB_NONE)
             ->where(function ($query): void {
@@ -300,9 +406,7 @@ final class NzbBacklogCreationService
                             ->limit(1);
                     })
                     ->limit(1);
-            }, '=', null)
-            ->select(['id', 'guid', 'name', 'categories_id', 'groups_id', 'leftguid', 'nzbstatus'])
-            ->get();
+            }, '=', null);
     }
 
     /**

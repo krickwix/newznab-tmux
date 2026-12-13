@@ -399,7 +399,7 @@ class PipelineSnapshotRepository
             $status[(string) $row->Variable_name] = (int) $row->Value;
         }
         $signals = $this->safety->signals();
-        $eligibleNzbs = $this->nzbBacklog->eligibleCandidateCount((int) config('nntmux.distributed_nzb_scan_cap', 10000));
+        $eligibleNzbs = $this->nzbBacklog->eligibleCandidateSignal((int) config('nntmux.distributed_nzb_scan_cap', 10000));
         $controlState = $this->state->loadState();
         $profileOverride = (new ControlProfileOverride)->effective();
         $yieldHistory = $this->state->backfillYieldHistory();
