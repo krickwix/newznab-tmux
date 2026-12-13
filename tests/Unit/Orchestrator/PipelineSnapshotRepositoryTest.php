@@ -419,6 +419,7 @@ final class PipelineSnapshotRepositoryTest extends TestCase
             'NNTMUX_ORCHESTRATOR_DB_SOFT_BREACH_CONSECUTIVE',
             'NNTMUX_ORCHESTRATOR_PROJECTION_EWMA_ALPHA',
             'NNTMUX_ORCHESTRATOR_ADAPTIVE_PROJECTION_HORIZON_MINUTES',
+            'NNTMUX_ORCHESTRATOR_OLDEST_BINARY_AGE_MODE',
         ];
         $saved = [];
         foreach ($keys as $key) {
@@ -434,6 +435,7 @@ final class PipelineSnapshotRepositoryTest extends TestCase
             self::assertSame(2, $orchestrator['database_soft_breach_consecutive']);
             self::assertSame(0.05, $orchestrator['projection_ewma_alpha']);
             self::assertSame(60, $orchestrator['adaptive_projection_horizon_minutes']);
+            self::assertSame('walk', $orchestrator['oldest_binary_age_mode']);
 
             $this->setEnvironmentValue('NNTMUX_ORCHESTRATOR_DB_SOFT_BREACH_CONSECUTIVE', '0');
             $this->setEnvironmentValue('NNTMUX_ORCHESTRATOR_PROJECTION_EWMA_ALPHA', '0.3');
@@ -442,6 +444,11 @@ final class PipelineSnapshotRepositoryTest extends TestCase
             self::assertSame(1, $orchestrator['database_soft_breach_consecutive']);
             self::assertSame(0.3, $orchestrator['projection_ewma_alpha']);
             self::assertSame(120, $orchestrator['adaptive_projection_horizon_minutes']);
+
+            $this->setEnvironmentValue('NNTMUX_ORCHESTRATOR_OLDEST_BINARY_AGE_MODE', 'Legacy');
+            self::assertSame('legacy', (require base_path('config/nntmux.php'))['orchestrator']['oldest_binary_age_mode']);
+            $this->setEnvironmentValue('NNTMUX_ORCHESTRATOR_OLDEST_BINARY_AGE_MODE', 'nonsense');
+            self::assertSame('walk', (require base_path('config/nntmux.php'))['orchestrator']['oldest_binary_age_mode']);
         } finally {
             foreach ($saved as $key => $value) {
                 $this->setEnvironmentValue($key, $value === false ? null : $value);

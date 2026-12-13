@@ -23,10 +23,11 @@ class PipelineSnapshotRepository
     private const string BACKFILL_TV_COMPLETE_SERIES_PATTERN = '(^|[^[:alnum:]])komplett[ ._-]+abenteuerserie[ ._-]+(19|20)[0-9]{2}([^[:alnum:]]|$).*(avi|mkv|mp4|mpeg|xvid|divx|h\\.?26[45])([^[:alnum:]]|$)';
 
     /**
-     * The `sb` derived table of capture()'s pipeline statement, hoisted so the
-     * equivalence test can run it beside the join form it replaced.
+     * The `sb` derived table of capture()'s pipeline statement, up to its
+     * `oba` term, hoisted so the equivalence test can run it beside the join
+     * form it replaced. See schedulableBinariesSql() for the oba term.
      */
-    private const string SCHEDULABLE_BINARIES_SQL = '(SELECT GREATEST(0, CAST(ab.pending AS SIGNED) - CAST(xb.pending AS SIGNED)) AS schedulable_binaries_backlog,
+    private const string SCHEDULABLE_BINARIES_HEAD_SQL = '(SELECT GREATEST(0, CAST(ab.pending AS SIGNED) - CAST(xb.pending AS SIGNED)) AS schedulable_binaries_backlog,
                     GREATEST(0, CAST(ab.parts AS SIGNED) - CAST(xb.parts AS SIGNED)) AS schedulable_parts_backlog,
                     ab.pending AS binaries_backlog,
                     oba.oldest_binary_age
@@ -50,14 +51,47 @@ class PipelineSnapshotRepository
                                     WHERE g.id IS NULL) og
                             INNER JOIN collections c ON c.groups_id = og.groups_id
                             INNER JOIN binaries b ON b.collections_id = c.id
-                            WHERE c.filecheck IN (0, 1, 2, 15, 16) AND b.partcheck = 0) AS x) AS xb
-                CROSS JOIN (SELECT COALESCE(TIMESTAMPDIFF(SECOND, (SELECT c.dateadded
+                            WHERE c.filecheck IN (0, 1, 2, 15, 16) AND b.partcheck = 0) AS x) AS xb';
+
+    /**
+     * oldest_binary_age, walk form (default): one range walk of
+     * ix_collection_dateadded stopping at the first schedulable collection
+     * with a pending binary. See the comment in captureSnapshot().
+     */
+    private const string OLDEST_BINARY_AGE_WALK_SQL = ' CROSS JOIN (SELECT COALESCE(TIMESTAMPDIFF(SECOND, (SELECT c.dateadded
                         FROM collections c FORCE INDEX (ix_collection_dateadded)
                         INNER JOIN usenet_groups g ON g.id = c.groups_id
                         WHERE c.dateadded IS NOT NULL AND c.filecheck IN (0, 1, 2, 15, 16)
                           AND (g.active = 1 OR g.backfill = 1)
                           AND (SELECT b.id FROM binaries b WHERE b.collections_id = c.id AND b.partcheck = 0 LIMIT 1) IS NOT NULL
                         ORDER BY c.dateadded LIMIT 1), NOW()), 0) AS oldest_binary_age) AS oba) AS sb';
+
+    /**
+     * oldest_binary_age, legacy form: the single-pass MIN over
+     * binaries -> collections -> usenet_groups shipped after the 2026-11-29
+     * incident (v317). Kept byte-for-byte as the env rollback target.
+     */
+    private const string OLDEST_BINARY_AGE_LEGACY_SQL = ' CROSS JOIN (SELECT COALESCE(TIMESTAMPDIFF(SECOND, MIN(c.dateadded), NOW()), 0) AS oldest_binary_age
+                        FROM binaries b
+                        INNER JOIN collections c ON c.id = b.collections_id
+                        INNER JOIN usenet_groups g ON g.id = c.groups_id
+                        WHERE b.partcheck = 0 AND c.filecheck IN (0, 1, 2, 15, 16)
+                          AND (g.active = 1 OR g.backfill = 1)) AS oba) AS sb';
+
+    /**
+     * The full `sb` derived table for the configured oldest_binary_age mode:
+     * NNTMUX_ORCHESTRATOR_OLDEST_BINARY_AGE_MODE=walk (default) or legacy.
+     * Anything else is walk, so a typo cannot silently select a form nobody
+     * asked for; legacy is the no-image rollback.
+     */
+    public static function schedulableBinariesSql(?string $mode = null): string
+    {
+        $mode ??= (string) config('nntmux.orchestrator.oldest_binary_age_mode', 'walk');
+
+        return self::SCHEDULABLE_BINARIES_HEAD_SQL.(strtolower(trim($mode)) === 'legacy'
+            ? self::OLDEST_BINARY_AGE_LEGACY_SQL
+            : self::OLDEST_BINARY_AGE_WALK_SQL);
+    }
 
     private readonly BackfillTargetSelector $targets;
 
@@ -262,36 +296,47 @@ class PipelineSnapshotRepository
         //   while the orphan set is empty, which it is today. Folding it into
         //   the inactive-group branch as a LEFT JOIN instead made that branch
         //   drive from collections and cost 0.59 s against 0.22 s.
-        // - oldest_binary_age is one global walk of collections in dateadded
-        //   order (FORCE INDEX ix_collection_dateadded) that stops at the
-        //   first schedulable collection holding a pending binary, probed with
-        //   a correlated `(SELECT b.id ... LIMIT 1) IS NOT NULL`.
-        //   Measured on live 2026-12-13: 3.1 ms against 2.09 s for the
-        //   single-pass MIN over binaries -> collections -> usenet_groups it
-        //   replaces (an ALL scan of 796k binaries, 63% of the whole
-        //   snapshot), returning the identical dateadded.
+        // - oldest_binary_age has two forms, chosen by
+        //   NNTMUX_ORCHESTRATOR_OLDEST_BINARY_AGE_MODE (schedulableBinariesSql()).
         //
-        //   History, because this is the shape the 2026-11-29 incident is
-        //   remembered for: the ordered-probe form then wedged the statement
-        //   for 3,801 s with no captured plan and no established mechanism,
-        //   and the single-pass MIN replaced it on the grounds that its cost
-        //   was linear and bounded. This walk keeps that property, and it
-        //   drops both constructs the two dead explanations needed:
-        //   * there is no per-(group, filecheck) lattice of partitions, so no
-        //     per-partition walk can multiply; it is one range scan of one
-        //     index, pinned by FORCE INDEX so the optimizer cannot pick
-        //     another driving order;
-        //   * there is no EXISTS, so there is no semi-join for the optimizer
-        //     to materialize. The EXISTS spelling of this same walk IS
-        //     planned as a materialized semi-join over every pending binary
-        //     and took 1.81 s; a scalar LIMIT 1 subquery cannot be.
-        //   Worst case -- every collection older than the answer has no
-        //   pending binary -- the walk visits each collection once with one
-        //   group eq_ref and one binaries index probe: the same linear bound
-        //   as the MIN it replaced (594k index rows), and still inside the
-        //   session max_statement_time. `dateadded IS NOT NULL` is required,
-        //   not cosmetic: ascending order puts NULLs first, and MIN() used to
-        //   skip them.
+        //   History. On 2026-11-29 an ordered-probe form of this term -- a
+        //   per-(group, filecheck) lattice of EXISTS probes walking each
+        //   partition in dateadded order -- wedged this statement for 3,801 s.
+        //   The orchestrator sat in capture() holding the leader lock while its
+        //   lease expired and every lane fell back to its timer. No plan was
+        //   captured (slow log and statement history were off) and the
+        //   mechanism is still unknown: both explanations offered (a semi-join
+        //   materialization flip on the EXISTS; an unbounded per-partition
+        //   walk) were refuted or never reproduced. `legacy`, the single-pass
+        //   MIN(c.dateadded) over binaries -> collections -> usenet_groups, was
+        //   chosen then because its cost is linear in the pending set with no
+        //   semi-join and no per-partition walk for the optimizer to get wrong:
+        //   predictable beat fast while the lease was what was at risk.
+        //
+        //   Why `walk` (the default) is acceptable now:
+        //   * the statement is bounded. capture() runs this whole statement
+        //     inside withStatementTimeout(), so a runaway plan hits the session
+        //     max_statement_time (20 s), skips one cycle and cannot hold the
+        //     lease. That bound did not exist on 2026-11-29 (#98 added it).
+        //   * measured on live 2026-12-13: legacy 2.087 s (ALL scan of 796k
+        //     binaries, ~63% of the snapshot) against walk 3.1 ms, returning the
+        //     identical dateadded. EXPLAIN: range on ix_collection_dateadded,
+        //     eq_ref usenet_groups, dependent ref probe on
+        //     ux_collection_id_filenumber.
+        //   * neither suspect construct is present. One range scan of one
+        //     index, pinned by FORCE INDEX -- no partition lattice. A scalar
+        //     `(SELECT b.id ... LIMIT 1) IS NOT NULL`, not EXISTS, so there is
+        //     no semi-join to materialize (the EXISTS spelling of this walk IS
+        //     materialized and took 1.81 s).
+        //   * worst case -- no older collection holds a pending binary -- is
+        //     one group eq_ref and one binaries index probe per older
+        //     collection: the same linear bound as legacy (~594k rows).
+        //   `dateadded IS NOT NULL` is required: ascending order puts NULLs
+        //   first, and MIN() skipped them.
+        //
+        //   Rollback without an image: set
+        //   NNTMUX_ORCHESTRATOR_OLDEST_BINARY_AGE_MODE=legacy on
+        //   nntmux-worker-orchestrator and restart it.
         // - the exact same pending-binary count also feeds binaries_backlog,
         //   which used to issue its own COUNT(*) (0.24 s) over the same rows.
         //
@@ -322,7 +367,7 @@ class PipelineSnapshotRepository
             nz.oldest_nzb_age,
             NOT EXISTS(SELECT 1 FROM usenet_groups g LEFT JOIN short_groups s ON s.name = g.name
                 WHERE g.active = 1'.$pausedClause.' AND (s.name IS NULL OR CAST(s.last_record AS SIGNED) - CAST(g.last_record AS SIGNED) > '.$this->currentGroupMaxLag().')) AS current_groups
-            FROM '.self::SCHEDULABLE_BINARIES_SQL.'
+            FROM '.self::schedulableBinariesSql().'
             CROSS JOIN (SELECT COALESCE(SUM(c.filecheck IN (0, 1, 2, 15, 16)), 0) AS schedulable_collections_backlog,
                     COALESCE(SUM(c.filecheck = 3), 0) AS ready_collections,
                     COALESCE(TIMESTAMPDIFF(SECOND, MIN(CASE WHEN c.filecheck IN (0, 1, 2, 15, 16) THEN c.dateadded END), NOW()), 0) AS oldest_collection_age,

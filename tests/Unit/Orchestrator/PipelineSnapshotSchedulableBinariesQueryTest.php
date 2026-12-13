@@ -8,7 +8,6 @@ use App\Services\Orchestrator\PipelineSnapshotRepository;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
-use ReflectionClass;
 use Tests\TestCase;
 
 /**
@@ -38,8 +37,17 @@ final class PipelineSnapshotSchedulableBinariesQueryTest extends TestCase
         $this->seedFixture();
 
         $legacy = $this->sbRow(self::LEGACY_SQL);
-        $current = $this->sbRow($this->currentSql());
+        foreach (['walk', 'legacy'] as $mode) {
+            $this->assertMatchesJoinForm($legacy, $this->sbRow($this->currentSql($mode)));
+        }
+    }
 
+    /**
+     * @param  array<string, int>  $legacy
+     * @param  array<string, int>  $current
+     */
+    private function assertMatchesJoinForm(array $legacy, array $current): void
+    {
         self::assertSame(
             $legacy['schedulable_binaries_backlog'],
             $current['schedulable_binaries_backlog'],
@@ -74,9 +82,9 @@ final class PipelineSnapshotSchedulableBinariesQueryTest extends TestCase
         ));
     }
 
-    public function test_oldest_binary_age_is_one_pinned_walk_without_a_semi_join_or_partition_lattice(): void
+    public function test_walk_mode_is_one_pinned_walk_without_a_semi_join_or_partition_lattice(): void
     {
-        $sql = $this->currentSql();
+        $sql = $this->currentSql('walk');
 
         // The 2026-11-29 incident: a per-(group, filecheck) ordered probe
         // using EXISTS wedged the statement for 3,801 s with no captured
@@ -110,6 +118,49 @@ final class PipelineSnapshotSchedulableBinariesQueryTest extends TestCase
         self::assertStringContainsString('ORDER BY c.dateadded LIMIT 1', $oba);
     }
 
+    public function test_legacy_mode_is_the_single_pass_join_not_a_per_partition_probe(): void
+    {
+        $sql = $this->currentSql('legacy');
+
+        // The rollback target for the walk. The 2026-11-29 incident: the
+        // ordered-probe form of this term wedged the statement for 3,801 s and
+        // took the orchestrator's lease with it, mechanism unknown. Legacy
+        // must stay the single-pass MIN over the join, linear in the pending
+        // set, with neither the ordered probe nor its (group, stage) lattice.
+        self::assertStringNotContainsString(
+            'ORDER BY c.dateadded LIMIT 1',
+            $sql,
+            'The per-partition ordered probe is what wedged capture() on 2026-11-29.'
+        );
+        self::assertStringNotContainsString(
+            'UNION ALL SELECT 15',
+            $sql,
+            'The (group, stage) lattice the probe iterated must be gone with it.'
+        );
+        self::assertStringNotContainsString('FORCE INDEX', $sql);
+        self::assertStringContainsString(
+            'COALESCE(TIMESTAMPDIFF(SECOND, MIN(c.dateadded), NOW()), 0) AS oldest_binary_age',
+            $sql,
+            'oldest_binary_age must stay the single-pass MIN over the join.'
+        );
+    }
+
+    public function test_the_mode_switch_defaults_to_walk_and_only_an_exact_legacy_selects_legacy(): void
+    {
+        $walk = $this->currentSql('walk');
+        $legacy = $this->currentSql('legacy');
+        self::assertNotSame($walk, $legacy);
+
+        self::assertSame($walk, PipelineSnapshotRepository::schedulableBinariesSql(''));
+        self::assertSame($walk, PipelineSnapshotRepository::schedulableBinariesSql('legacyy'));
+        self::assertSame($legacy, PipelineSnapshotRepository::schedulableBinariesSql(' LEGACY '));
+
+        config(['nntmux.orchestrator.oldest_binary_age_mode' => 'legacy']);
+        self::assertSame($legacy, PipelineSnapshotRepository::schedulableBinariesSql());
+        config(['nntmux.orchestrator.oldest_binary_age_mode' => 'walk']);
+        self::assertSame($walk, PipelineSnapshotRepository::schedulableBinariesSql());
+    }
+
     public function test_a_collection_whose_group_row_is_gone_is_not_counted_as_schedulable(): void
     {
         $this->seedFixture();
@@ -141,13 +192,14 @@ final class PipelineSnapshotSchedulableBinariesQueryTest extends TestCase
         // Collection 1 is the oldest schedulable collection in the fixture but
         // every binary on it is checked, so it must not set the age. Collection
         // 2 is two hours old and still pending, and does.
-        self::assertEqualsWithDelta(7_200, $this->sbRow($this->currentSql())['oldest_binary_age'], 5.0);
+        foreach (['walk', 'legacy'] as $mode) {
+            self::assertEqualsWithDelta(7_200, $this->sbRow($this->currentSql($mode))['oldest_binary_age'], 5.0, $mode);
+        }
     }
 
-    private function currentSql(): string
+    private function currentSql(string $mode = 'walk'): string
     {
-        return (string) (new ReflectionClass(PipelineSnapshotRepository::class))
-            ->getConstant('SCHEDULABLE_BINARIES_SQL');
+        return PipelineSnapshotRepository::schedulableBinariesSql($mode);
     }
 
     /** @return array<string, int> */
