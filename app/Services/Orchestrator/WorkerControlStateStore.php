@@ -155,7 +155,10 @@ class WorkerControlStateStore
     public function storeSnapshot(PipelineSnapshot $snapshot): void
     {
         $value = [
-            'schema_version' => 5,
+            // 6: binaries excludes the in-flight boneless pool when
+            // binaries_in_flight_excluded is true.
+            'schema_version' => 6,
+            'binaries_in_flight_excluded' => PipelineSnapshotRepository::binariesExcludeInFlight(),
             'parts' => $snapshot->schedulablePartsBacklog(),
             'binaries' => $snapshot->schedulableBinariesBacklog(),
             'collections' => $snapshot->schedulableCollectionsBacklog(),

@@ -278,12 +278,20 @@ return [
         // collections are purge-bound, not backlog. Pending collections in these
         // groups younger than in_flight_collection_minutes are left out of every
         // collection count the gates and pressure read. Set the minutes to
-        // NNTMUX_HOPELESS_PURGE_AGE_MINUTES. Either one empty or 0 disables it.
+        // NNTMUX_HOPELESS_PURGE_AGE_MINUTES + 2 (one purge pass; equal to the
+        // purge age, bursts crossing the boundary read as a collections
+        // sawtooth). Either one empty or 0 disables it.
         'in_flight_collection_groups' => array_values(array_filter(array_map(
             static fn (string $group): string => strtolower(trim($group)),
             explode(',', (string) env('NNTMUX_ORCHESTRATOR_IN_FLIGHT_COLLECTION_GROUPS', ''))
         ))),
         'in_flight_collection_minutes' => min(120, max(0, (int) env('NNTMUX_ORCHESTRATOR_IN_FLIGHT_COLLECTION_MINUTES', 0))),
+        // Also take the in-flight pool out of the schedulable binaries figure
+        // (one pending binary per in-flight collection). Blank or anything
+        // but false/0/off/no means on; false is the no-image rollback.
+        'in_flight_binaries_excluded' => (static fn (mixed $value): bool => is_bool($value)
+            ? $value
+            : ! in_array(strtolower(trim((string) $value)), ['false', '0', 'off', 'no'], true))(env('NNTMUX_ORCHESTRATOR_IN_FLIGHT_BINARIES_EXCLUDED', true)),
         // Admit backfill at neutral pressure when the target's safe quantity
         // (sized from its own learned growth) is at least one 10k task.
         // How far (articles) an active group may trail the server and still

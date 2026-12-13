@@ -435,7 +435,11 @@ class PipelineSnapshotRepository
         // was never the same guard, just a quieter one.
         $binariesBacklog = (int) ($pipeline->binaries_backlog ?? 0);
         $schedulableParts = (int) ($pipeline->schedulable_parts_backlog ?? 0);
-        $schedulableBinaries = (int) ($pipeline->schedulable_binaries_backlog ?? 0);
+        $schedulableBinaries = self::withoutInFlightBinaries(
+            (int) ($pipeline->schedulable_binaries_backlog ?? 0),
+            $inFlightCollections,
+            self::binariesExcludeInFlight(),
+        );
         $schedulableCollections = $schedulableCollectionsGated;
         $backlogs = [
             'parts' => $schedulableParts,
@@ -1876,10 +1880,18 @@ class PipelineSnapshotRepository
         $previousFresh = $previous !== null
             && $elapsed >= 1
             && $elapsed <= (int) config('nntmux.orchestrator.snapshot_max_age_seconds', 180);
+        // Schema 6 took the in-flight boneless pool out of the binaries
+        // figure (~560k of ~1.0M on 2026-12-13). A schema 5 reading, or one
+        // taken with the other setting of the switch, is a different
+        // quantity: diffing against it would report the pool as a one-cycle
+        // drain or flood, so the binaries rate cold-starts instead.
+        $binariesBasisMatches = (int) ($previous['schema_version'] ?? 0) >= 6
+            && (bool) ($previous['binaries_in_flight_excluded'] ?? false) === self::binariesExcludeInFlight();
         foreach ($now as $stage => $value) {
             $schedulableStage = in_array($stage, ['parts', 'binaries', 'collections', 'collections_total', 'recovery_sources'], true);
             $previousCompatible = $previousFresh
-                && (! $schedulableStage || (int) ($previous['schema_version'] ?? 0) >= 4);
+                && (! $schedulableStage || (int) ($previous['schema_version'] ?? 0) >= 4)
+                && ($stage !== 'binaries' || $binariesBasisMatches);
             $rate = ! $previousCompatible ? 0.0 : ($value - (int) ($previous[$stage] ?? $value)) * 60 / $elapsed;
             $rates[$stage] = $rate;
             $ewma[$stage] = ! $previousCompatible ? 0.0 : 0.3 * $rate + 0.7 * (float) ($previous['ewma_'.$stage] ?? 0.0);
@@ -1910,10 +1922,13 @@ class PipelineSnapshotRepository
      * Only the configured groups, only pending filechecks in active or
      * backfill groups (the same population the schedulable and total counts
      * use), and only rows younger than the configured minutes are counted.
-     * Keep the minutes equal to NNTMUX_HOPELESS_PURGE_AGE_MINUTES: shorter
-     * still counts part of the pool, longer would also hide collections the
-     * purge has already declined to delete. Real collections in these groups
-     * are hidden from the gates for at most those minutes.
+     * Set the minutes to NNTMUX_HOPELESS_PURGE_AGE_MINUTES + 2 (one purge
+     * pass): at exactly the purge age a run's burst crossed the boundary
+     * before the purge (every ~31 s per shard) reached it and sat counted as
+     * ordinary for up to a minute, a +25-40k collections sawtooth every ~3
+     * min on 2026-12-13. Much longer would hide collections the purge has
+     * already declined to delete. Real collections in these groups are
+     * hidden from the gates for at most those minutes.
      *
      * Two statements on purpose. Joined to usenet_groups, MariaDB walks
      * ix_collections_release_stage6 end to end (type=index, ~400 ms on 2026-11-27
@@ -1969,6 +1984,38 @@ class PipelineSnapshotRepository
             'schedulable' => max(0, $schedulable - $inFlight),
             'in_flight' => $inFlight,
         ];
+    }
+
+    /**
+     * Whether the in-flight boneless pool is taken out of the schedulable
+     * binaries figure (NNTMUX_ORCHESTRATOR_IN_FLIGHT_BINARIES_EXCLUDED,
+     * default on; false is the no-image rollback).
+     */
+    public static function binariesExcludeInFlight(): bool
+    {
+        return (bool) config('nntmux.orchestrator.in_flight_binaries_excluded', true);
+    }
+
+    /**
+     * Remove the in-flight pool from the schedulable binaries figure.
+     *
+     * Each in-flight collection is a one-article boneless collection holding
+     * one pending binary: measured 2026-12-13 01:13 UTC, 561,015 in-flight
+     * collections held 563,700 partcheck=0 binaries (ratio 1.005), 56% of the
+     * ~1.0M schedulable binaries the pressure signals read. The purge deletes
+     * them at 20 min, so they are not binaries work; counting them made the
+     * guard throttle header ingest in proportion to ingest speed. The
+     * collection count is reused: the exact binaries join costs 2.63 s
+     * against 0.27 s. The raw binaries backlog (physical capacity fence,
+     * dashboards) is untouched.
+     */
+    private static function withoutInFlightBinaries(int $schedulable, int $inFlightCollections, bool $enabled): int
+    {
+        if (! $enabled) {
+            return $schedulable;
+        }
+
+        return max(0, $schedulable - max(0, $inFlightCollections));
     }
 
     private function physicalCapacityHigh(

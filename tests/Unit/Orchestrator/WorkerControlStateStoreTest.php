@@ -126,7 +126,8 @@ final class WorkerControlStateStoreTest extends TestCase
         ));
 
         self::assertSame([
-            'schema_version' => 5,
+            'schema_version' => 6,
+            'binaries_in_flight_excluded' => true,
             'parts' => 8,
             'binaries' => 9,
             'collections' => 10,
