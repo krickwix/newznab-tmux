@@ -566,6 +566,18 @@ return [
     // nntmux_worker_items_total{worker="binaries",item="article_range",result="lock_timeout"}
     // and logged rather than dropped silently.
     'binaries_article_range_lock_wait_seconds' => max(1, (int) env('NNTMUX_BINARIES_ARTICLE_RANGE_LOCK_WAIT_SECONDS', 5)),
+    // Run every small group's header update (the update_group_headers
+    // entries of a safe-binaries cycle) in ONE artisan child instead of one
+    // child per group. ~20 small groups x ~0.3 CPU-s of artisan boot each
+    // was ~0.1 core of pure boot. Blank or anything but false/0/off/no means
+    // on; false restores one child per group.
+    'binaries_small_groups_batched' => (static fn (mixed $value): bool => is_bool($value)
+        ? $value
+        : ! in_array(strtolower(trim((string) $value)), ['false', '0', 'off', 'no'], true))(env('NNTMUX_BINARIES_SMALL_GROUPS_BATCHED', true)),
+    // Seconds the batched child may spend before it leaves the remaining
+    // small groups for the next cycle (logged), so one slow group cannot
+    // stretch the cycle. 0 = no limit. Blank => 45.
+    'binaries_small_groups_batch_budget_seconds' => max(0, filter_var(env('NNTMUX_BINARIES_SMALL_GROUPS_BATCH_BUDGET_SECONDS'), FILTER_VALIDATE_INT, ['options' => ['default' => 45]])),
     // Seconds a tmux monitor statistics snapshot may be reused from the shared
     // cache. Every distributed worker that gates on release/collection counts
     // recomputes the same ~20 statements on its own schedule, so one pod's
