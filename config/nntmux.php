@@ -765,6 +765,14 @@ return [
     // Deferred ids retried, and overdue ids forced, per recount call.
     'ingest_recount_retry_limit' => filter_var(env('NNTMUX_BINARIES_RECOUNT_RETRY_LIMIT'), FILTER_VALIDATE_INT, ['options' => ['default' => 500, 'min_range' => 0]]),
     'ingest_recount_force_limit' => filter_var(env('NNTMUX_BINARIES_RECOUNT_FORCE_LIMIT'), FILTER_VALIDATE_INT, ['options' => ['default' => 20, 'min_range' => 0]]),
+    // Incremental recount of large binaries (IncrementalPartRecounts): a
+    // binary whose stored currentparts is >= min_parts gets the batch's
+    // inserted-row count added instead of a COUNT(*) over all its parts,
+    // capped one below its completion bar, with an exact count at least
+    // every exact_seconds. Off by default: false keeps the exact recount.
+    'ingest_recount_incremental' => filter_var(env('NNTMUX_RECOUNT_INCREMENTAL', false), FILTER_VALIDATE_BOOL),
+    'ingest_recount_incremental_min_parts' => filter_var(env('NNTMUX_RECOUNT_INCREMENTAL_MIN_PARTS'), FILTER_VALIDATE_INT, ['options' => ['default' => 1000, 'min_range' => 1]]),
+    'ingest_recount_incremental_exact_seconds' => filter_var(env('NNTMUX_RECOUNT_INCREMENTAL_EXACT_SECONDS'), FILTER_VALIDATE_INT, ['options' => ['default' => 300, 'min_range' => 1]]),
 
     // Temporary companion to the above (design section 4): on a key miss, look
     // up the LEGACY `name . partCount` key and adopt that collection, so a

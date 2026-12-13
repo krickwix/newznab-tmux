@@ -383,6 +383,7 @@ final class HeaderStorageService
         // Committed: now the one short X lock per binary, outside the chunk
         // transaction. A failure is logged by the handler; the parts are
         // committed and the next chunk touching the binary recounts it.
+        $this->binaryHandler->noteInsertedParts($this->partHandler->insertedPartTally());
         $this->binaryHandler->syncPartCounts($this->config->binariesUpdateChunkSize);
 
         $this->failedInserts = array_merge(

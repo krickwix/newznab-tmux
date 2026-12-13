@@ -77,7 +77,13 @@ final class BinaryHandler
     /** Recount ids dropped because the binary already overflowed (process lifetime). */
     private int $recountOverflowSkips = 0;
 
-    public function __construct(private ?DeferredPartRecounts $deferredRecounts = null) {}
+    /** @var array<int, array{0:int,1:int}> binaries id => [parts, bytes] this batch inserted, exactly known */
+    private array $insertedPartTally = [];
+
+    public function __construct(
+        private ?DeferredPartRecounts $deferredRecounts = null,
+        private ?IncrementalPartRecounts $incrementalRecounts = null,
+    ) {}
 
     /**
      * The binary identity a header resolves to inside its collection.
@@ -108,6 +114,19 @@ final class BinaryHandler
         $this->inBatchCappedIndexes = [];
         $this->partBudgets = [];
         $this->batchPartCounts = [];
+        $this->insertedPartTally = [];
+    }
+
+    /**
+     * Rows the committed batch inserted per binary (PartHandler::
+     * insertedPartTally()). Only these binaries may take the incremental
+     * recount; every other one is counted exactly.
+     *
+     * @param  array<int, array{0:int,1:int}>  $tally  binaries id => [parts, bytes]
+     */
+    public function noteInsertedParts(array $tally): void
+    {
+        $this->insertedPartTally = $tally;
     }
 
     /**
@@ -828,7 +847,7 @@ final class BinaryHandler
 
         try {
             foreach (array_chunk($all, $batch) as $chunk) {
-                [$done, $skipped] = $this->runBinaryWriteWithRetry(fn (): array => $this->syncPartCountChunk($chunk));
+                [$done, $skipped] = $this->runBinaryWriteWithRetry(fn (): array => $this->syncPartCountChunk($chunk, $retrySet));
                 $resolved = array_values(array_filter($done, static fn (int $id): bool => isset($retrySet[$id])));
                 $deferred->resolve($resolved);
                 $deferred->defer($skipped);
@@ -862,6 +881,11 @@ final class BinaryHandler
     private function deferredRecounts(): DeferredPartRecounts
     {
         return $this->deferredRecounts ??= new DeferredPartRecounts;
+    }
+
+    private function incrementalRecounts(): IncrementalPartRecounts
+    {
+        return $this->incrementalRecounts ??= new IncrementalPartRecounts;
     }
 
     /** @param  list<int>  $ids */
@@ -954,9 +978,10 @@ final class BinaryHandler
 
     /**
      * @param  list<int>  $ids  ascending
+     * @param  array<int, true>  $retrySet  deferred ids being retried: their counter may be stale
      * @return array{0: list<int>, 1: list<int>} [ids that need nothing more, ids skipped because locked]
      */
-    private function syncPartCountChunk(array $ids): array
+    private function syncPartCountChunk(array $ids, array $retrySet = []): array
     {
         // Non-locking read of the current counters FIRST, so an overflowed
         // binary is dropped before countParts() reads its (tens of thousands
@@ -969,6 +994,8 @@ final class BinaryHandler
         // value can only cause a redundant (GREATEST) update, never skip a
         // needed one.
         $counters = $this->recountableCounters($ids);
+        $large = $this->largeBinaryCounters($counters);
+        $counters = array_diff_key($counters, $large);
         $counts = $counters === [] ? [] : $this->countParts(array_keys($counters));
 
         $need = [];
@@ -981,8 +1008,162 @@ final class BinaryHandler
 
         // Ids without parts or without a binaries row (purged) need nothing.
         $skipped = $need === [] ? [] : $this->syncPartCountsWithoutWaiting($need);
+        if ($large !== []) {
+            $skipped = array_merge($skipped, $this->syncLargePartCounts(array_keys($large), $retrySet));
+        }
 
         return [array_values(array_diff($ids, $skipped)), $skipped];
+    }
+
+    /**
+     * Counters of the binaries the incremental recount owns: stored
+     * currentparts at or above NNTMUX_RECOUNT_INCREMENTAL_MIN_PARTS. Empty
+     * when NNTMUX_RECOUNT_INCREMENTAL is off, which leaves every id on the
+     * exact path above, as before.
+     *
+     * @param  array<int, array{0:int,1:int}>  $counters
+     * @return array<int, array{0:int,1:int}>
+     */
+    private function largeBinaryCounters(array $counters): array
+    {
+        $incremental = $this->incrementalRecounts();
+        if ($counters === [] || ! $incremental->enabled()) {
+            return [];
+        }
+
+        $minParts = $incremental->minParts();
+
+        return array_filter($counters, static fn (array $counter): bool => $counter[0] >= $minParts);
+    }
+
+    /**
+     * Recount of large binaries, in one wait-free transaction:
+     *  1. lock the rows nobody else holds (SKIP LOCKED; held rows are
+     *     deferred, and a deferred id is always counted exactly on retry), and
+     *     read their LATEST counters through that locking read;
+     *  2. a binary whose inserted count this batch is exactly known, whose
+     *     last exact count is younger than exact_seconds, and whose counter
+     *     plus that count stays at or below cap() gets the count ADDED;
+     *  3. every other one is COUNTed now, under the row lock, and its
+     *     counter SET to the count (not GREATEST).
+     *
+     * Why the count runs under the lock: a part another chunk commits after
+     * the count is then always added later by that chunk's own recount,
+     * which needs this row lock and so runs after this commit (or is
+     * deferred and counted exactly). The SET therefore never drops a
+     * committed part. It can lower the counter, which is the point: a part
+     * counted both by an exact count and, an instant later, by its own
+     * chunk's increment (the chunk committed between the two) is an
+     * over-count, and the next exact count removes it. Increments never take
+     * the counter past cap(), and a counter above cap() only ever comes from
+     * an exact count, so an over-count can never make a binary look complete.
+     *
+     * Wait-free: the locking read skips held rows, the parts count is a
+     * consistent (non-locking) read, and the UPDATEs touch only rows this
+     * transaction already holds. So it can never be part of a lock cycle.
+     *
+     * @param  list<int>  $ids  ascending
+     * @param  array<int, true>  $retrySet
+     * @return list<int> ids skipped because another transaction held them (or deleted meanwhile)
+     */
+    private function syncLargePartCounts(array $ids, array $retrySet): array
+    {
+        $incremental = $this->incrementalRecounts();
+        $candidates = array_values(array_filter(
+            $ids,
+            fn (int $id): bool => isset($this->insertedPartTally[$id]) && ! isset($retrySet[$id]),
+        ));
+        $fresh = $incremental->freshExact($candidates);
+        $placeholders = implode(',', array_fill(0, \count($ids), '?'));
+        $add = [];
+        $set = [];
+        $exactReasons = [];
+        $counted = [];
+
+        DB::beginTransaction();
+        try {
+            $locked = [];
+            foreach (DB::select(
+                "SELECT id, currentparts, partsize, totalparts FROM binaries WHERE id IN ({$placeholders}) ORDER BY id FOR UPDATE SKIP LOCKED",
+                $ids,
+            ) as $row) {
+                $locked[(int) $row->id] = [(int) $row->currentparts, (int) $row->partsize, (int) ($row->totalparts ?? 0)];
+            }
+
+            $exact = [];
+            foreach ($locked as $id => [$currentParts, , $totalParts]) {
+                if (self::isOverflowed($currentParts, $totalParts)) {
+                    $this->recountOverflowSkips++;
+
+                    continue;
+                }
+
+                $reason = match (true) {
+                    isset($retrySet[$id]) => 'retry',
+                    ! isset($this->insertedPartTally[$id]) => 'unknown',
+                    ! isset($fresh[$id]) => 'ttl',
+                    $currentParts + $this->insertedPartTally[$id][0] > $incremental->cap($totalParts) => 'cap',
+                    default => null,
+                };
+                if ($reason === null) {
+                    if ($this->insertedPartTally[$id][0] > 0 || $this->insertedPartTally[$id][1] > 0) {
+                        $add[$id] = $this->insertedPartTally[$id];
+                    }
+                    $incremental->record('incremental');
+
+                    continue;
+                }
+
+                $exact[] = $id;
+                $exactReasons[$reason] = ($exactReasons[$reason] ?? 0) + 1;
+            }
+
+            // Ids without parts rows keep their counter, as on the exact path.
+            foreach ($exact === [] ? [] : $this->countParts($exact) as $id => [$parts, $bytes]) {
+                $counted[] = $id;
+                if ($parts !== $locked[$id][0] || $bytes !== $locked[$id][1]) {
+                    $set[$id] = [$parts, $bytes];
+                }
+            }
+            $counted = array_values(array_unique(array_merge($counted, $exact)));
+
+            $this->applyLargeCounterWrites($add, 'b.currentparts = b.currentparts + u.parts, b.partsize = b.partsize + u.bytes');
+            $this->applyLargeCounterWrites($set, 'b.currentparts = u.parts, b.partsize = u.bytes');
+
+            DB::commit();
+        } catch (Throwable $e) {
+            DB::rollBack();
+
+            throw $e;
+        }
+
+        foreach ($exactReasons as $reason => $count) {
+            $incremental->record('exact_'.$reason, $count);
+        }
+        $incremental->markExact($counted);
+
+        return array_values(array_diff($ids, array_keys($locked)));
+    }
+
+    /** @param  array<int, array{0:int,1:int}>  $byId  binaries id => [parts, bytes] */
+    private function applyLargeCounterWrites(array $byId, string $assignments): void
+    {
+        if ($byId === []) {
+            return;
+        }
+
+        ksort($byId, SORT_NUMERIC);
+        $selects = [];
+        $bindings = [];
+        foreach ($byId as $id => [$parts, $bytes]) {
+            $selects[] = 'SELECT ? AS id, ? AS parts, ? AS bytes';
+            array_push($bindings, $id, $parts, $bytes);
+        }
+
+        DB::statement(
+            'UPDATE binaries b INNER JOIN ('.implode(' UNION ALL ', $selects).') u ON u.id = b.id SET '.$assignments,
+            $bindings,
+        );
     }
 
     /**
