@@ -636,6 +636,7 @@ class WorkerOrchestrator
                 'rates_per_minute' => $snapshot->backlogRatesPerMinute,
                 'ewma_per_minute' => $snapshot->backlogEwmaPerMinute,
                 'projection_ewma_per_minute' => $snapshot->backlogProjectionEwmaPerMinute,
+                'pressure_growth_per_minute' => $snapshot->backlogPressureGrowthPerMinute,
                 'oldest_age_seconds' => [
                     'binaries' => $snapshot->oldestBinaryAgeSeconds,
                     'collections' => $snapshot->oldestCollectionAgeSeconds,

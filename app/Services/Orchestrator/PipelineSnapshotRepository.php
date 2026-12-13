@@ -489,7 +489,13 @@ class PipelineSnapshotRepository
             $ages['nzbs'] = 0;
         }
         $now = time();
-        [$rates, $ewma, $projectionEwma] = $this->rates($backlogs, $previous);
+        [$rates, $ewma, $projectionEwma, $growthWindow] = $this->rates($backlogs, $previous);
+        // The growth every pressure signal projects with: the windowed level
+        // delta (default) or, with NNTMUX_ORCHESTRATOR_PROJECTION_MODE=ewma,
+        // exactly the previous behaviour -- the fast EWMA here and the slow
+        // projection EWMA in the adaptive planner.
+        $deltaProjection = self::projectionMode() === 'delta';
+        $pressureGrowth = $deltaProjection ? $growthWindow['growth'] : $ewma;
         $physicalCapacityHigh = $this->physicalCapacityHigh(
             $physicalParts,
             $binariesBacklog,
@@ -497,12 +503,12 @@ class PipelineSnapshotRepository
             $totalCollections,
             $recoverySourceCollections,
         );
-        $high = $physicalCapacityHigh || $this->pressure->isHigh($backlogs, $ages, $ewma);
+        $high = $physicalCapacityHigh || $this->pressure->isHigh($backlogs, $ages, $pressureGrowth);
         $windowLow = $this->window->collectionsLow();
         $lowClassifier = $windowLow === null
             ? $this->pressure
             : $this->pressure->withLowWatermarks(['collections' => $windowLow, 'collections_total' => $windowLow]);
-        $low = ! $physicalCapacityHigh && $lowClassifier->isLow($backlogs, $ewma);
+        $low = ! $physicalCapacityHigh && $lowClassifier->isLow($backlogs, $pressureGrowth);
         $workerTelemetry = (new DistributedWorkerTelemetry)->snapshot(['releases'], (float) $now);
         // Unavailable telemetry is not a zero counter. Reading it as one reports
         // a false zero yield, and persisting that zero would make the next
@@ -594,6 +600,8 @@ class PipelineSnapshotRepository
             safetySampleAgeSeconds: $signals['sample_age_seconds'] ?? 0,
             backlogProjectionEwmaPerMinute: $projectionEwma,
             releaseCreatedSamples: $releaseCreatedSamples,
+            backlogPressureGrowthPerMinute: $deltaProjection ? $growthWindow['growth'] : [],
+            backlogGrowthSamples: $growthWindow['samples'],
         );
     }
 
@@ -1866,7 +1874,12 @@ class PipelineSnapshotRepository
     /**
      * @param  array<string, int>  $now
      * @param  array<string, int|float>|null  $previous
-     * @return array{array<string, float>, array<string, float>, array<string, float>}
+     * @return array{
+     *     array<string, float>,
+     *     array<string, float>,
+     *     array<string, float>,
+     *     array{growth: array<string, float>, samples: list<array{0: int, 1: array<string, int>}>}
+     * }
      */
     private function rates(array $now, ?array $previous): array
     {
@@ -1903,7 +1916,27 @@ class PipelineSnapshotRepository
                 : $projectionAlpha * $rate + (1.0 - $projectionAlpha) * (float) ($previous['projection_ewma_'.$stage] ?? 0.0);
         }
 
-        return [$rates, $ewma, $projectionEwma];
+        // The windowed growth keeps its own sample ring, always maintained so
+        // switching NNTMUX_ORCHESTRATOR_PROJECTION_MODE back is warm. Same
+        // freshness bound as the rates: a gap past snapshot_max_age_seconds
+        // (a restart) or a change of binaries basis starts the ring over.
+        $growthWindow = (new BacklogGrowthWindow(
+            60 * $this->boundedIntConfig('projection_window_minutes', 15, 1, 240),
+        ))->advance(
+            $now,
+            $currentTime,
+            $previousFresh && $binariesBasisMatches ? ($previous['growth_samples'] ?? []) : [],
+        );
+
+        return [$rates, $ewma, $projectionEwma, $growthWindow];
+    }
+
+    /** 'delta' (default) or 'ewma'; anything else is delta. */
+    public static function projectionMode(): string
+    {
+        return strtolower(trim((string) config('nntmux.orchestrator.projection_mode', 'delta'))) === 'ewma'
+            ? 'ewma'
+            : 'delta';
     }
 
     /**

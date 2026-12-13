@@ -464,10 +464,23 @@ return [
         // fill cycles and held header ingest at the guard timer (replay of 6 h
         // of live decisions: mean planned sleep 95 s; alpha 0.05 over 60 min:
         // 45 s; over 30 min: 32 s). Only the header timer reads these two keys;
-        // backfill admission (PipelinePressureClassifier) keeps the fast EWMA
-        // and pressure_projection_horizon_minutes. alpha 0.3 + horizon 120
-        // restores the previous behaviour exactly.
+        // backfill admission (PipelinePressureClassifier) keeps
+        // pressure_projection_horizon_minutes. Since projection_mode below
+        // defaults to delta, the slow EWMA is only the projection_mode=ewma
+        // rollback; alpha 0.3 + horizon 120 there restores the pre-#104
+        // header timer exactly.
         'projection_ewma_alpha' => min(1.0, max(0.001, (float) filter_var(env('NNTMUX_ORCHESTRATOR_PROJECTION_EWMA_ALPHA'), FILTER_VALIDATE_FLOAT, ['options' => ['default' => 0.05]]))),
+        // Growth every pressure signal (the adaptive header timer AND the
+        // global high/low classifier) projects with. 'delta' (default): the
+        // level change from the newest snapshot at least
+        // projection_window_minutes old, blind to the 1-3 min ingest bursts
+        // both EWMAs passed through (v319: header timer at 160 s on 49% of
+        // cycles, pressure=high on 79%, while the real backlog was flat).
+        // 'ewma' restores the previous behaviour exactly (slow EWMA above for
+        // the header timer, fast EWMA for the classifier). Blank or anything
+        // else means delta.
+        'projection_mode' => strtolower(trim((string) env('NNTMUX_ORCHESTRATOR_PROJECTION_MODE', 'delta'))) === 'ewma' ? 'ewma' : 'delta',
+        'projection_window_minutes' => min(240, max(1, (int) filter_var(env('NNTMUX_ORCHESTRATOR_PROJECTION_WINDOW_MINUTES'), FILTER_VALIDATE_INT, ['options' => ['default' => 15]]))),
         'adaptive_projection_horizon_minutes' => min(1440, max(1, (int) filter_var(env('NNTMUX_ORCHESTRATOR_ADAPTIVE_PROJECTION_HORIZON_MINUTES'), FILTER_VALIDATE_INT, ['options' => ['default' => 60]]))),
         'body_recovery_source_regex_ids' => array_values(array_map(
             'intval',

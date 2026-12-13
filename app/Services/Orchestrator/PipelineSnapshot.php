@@ -110,6 +110,14 @@ final readonly class PipelineSnapshot
         // yield is measured over.
         /** @var list<array{0: int, 1: int}> */
         public array $releaseCreatedSamples = [],
+        // Growth every pressure signal projects with (level delta over
+        // projection_window_minutes). Empty means "not this mode": readers
+        // fall back to the projection EWMA, then the fast one.
+        /** @var array<string, float> */
+        public array $backlogPressureGrowthPerMinute = [],
+        // Trailing (observed_at, levels) samples the growth is measured over.
+        /** @var list<array{0: int, 1: array<string, int>}> */
+        public array $backlogGrowthSamples = [],
     ) {}
 
     public function withPermitOutcome(
@@ -206,6 +214,8 @@ final readonly class PipelineSnapshot
             backlogProjectionEwmaPerMinute: $this->backlogProjectionEwmaPerMinute,
             databaseSoftBreachStreak: $this->databaseSoftBreachStreak,
             releaseCreatedSamples: $this->releaseCreatedSamples,
+            backlogPressureGrowthPerMinute: $this->backlogPressureGrowthPerMinute,
+            backlogGrowthSamples: $this->backlogGrowthSamples,
         );
     }
 

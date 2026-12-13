@@ -125,6 +125,14 @@ final class AdaptiveWorkerControlPlanner
     /**
      * Level plus projected growth, as a fraction of the stage's watermark.
      *
+     * The growth is the level delta over projection_window_minutes (15) when
+     * the snapshot carries it (NNTMUX_ORCHESTRATOR_PROJECTION_MODE=delta, the
+     * default): even the slow EWMA below still passed each 1-3 min binaries
+     * burst and collections-boundary wave through, holding the header timer
+     * at 160 s on 49% of v319 cycles while the real backlog was flat. A
+     * replay of the v319 and v317 decision logs with the window: 98-100% at
+     * the steady tier. ewma mode restores the slow EWMA below exactly.
+     *
      * The growth is the slow projection EWMA, not the fast one: the fast
      * EWMA's ~1 min time constant turned each binaries or backfill run's own
      * insert burst into a projected breach and held header ingest at the
@@ -136,7 +144,8 @@ final class AdaptiveWorkerControlPlanner
     private function pressure(string $stage, int $backlog, PipelineSnapshot $snapshot): float
     {
         $limit = max(1, (int) config('nntmux.orchestrator.high_watermarks.'.$stage, PHP_INT_MAX));
-        $growth = max(0.0, (float) ($snapshot->backlogProjectionEwmaPerMinute[$stage]
+        $growth = max(0.0, (float) ($snapshot->backlogPressureGrowthPerMinute[$stage]
+            ?? $snapshot->backlogProjectionEwmaPerMinute[$stage]
             ?? $snapshot->backlogEwmaPerMinute[$stage]
             ?? 0.0));
         if (! is_finite($growth)) {
