@@ -37,8 +37,10 @@ final class PipelineSnapshotSchedulableBinariesQueryTest extends TestCase
         $this->seedFixture();
 
         $legacy = $this->sbRow(self::LEGACY_SQL);
-        foreach (['walk', 'legacy'] as $mode) {
-            $this->assertMatchesJoinForm($legacy, $this->sbRow($this->currentSql($mode)));
+        foreach ([false, true] as $v2) {
+            foreach (['walk', 'legacy'] as $mode) {
+                $this->assertMatchesJoinForm($legacy, $this->sbRow($this->currentSql($mode, $v2)));
+            }
         }
     }
 
@@ -152,7 +154,7 @@ final class PipelineSnapshotSchedulableBinariesQueryTest extends TestCase
         // statement timeout on ~9% of v319 cycles; every completed run used a
         // ref probe on ix_collections_release_stage0.
         foreach (['walk', 'legacy'] as $mode) {
-            $sql = $this->currentSql($mode);
+            $sql = $this->currentSql($mode, v2: false);
             $branch = substr($sql, (int) strpos($sql, 'FROM usenet_groups g'));
             $branch = substr($branch, 0, (int) strpos($branch, 'UNION ALL'));
 
@@ -162,6 +164,29 @@ final class PipelineSnapshotSchedulableBinariesQueryTest extends TestCase
                 $mode,
             );
             self::assertStringContainsString('WHERE g.active <> 1 AND g.backfill <> 1', $branch, $mode);
+            self::assertSame(1, substr_count($sql, 'ix_collections_release_stage0'), $mode);
+        }
+    }
+
+    public function test_v2_drives_the_inactive_group_branch_from_the_group_ids_that_hold_collections(): void
+    {
+        // v1 probed collections once for each of the ~111k inactive groups
+        // and found nothing (202 ms). v2 starts from the distinct group ids
+        // in collections, as the orphan branch does, keeping the stage0 pin.
+        foreach (['walk', 'legacy'] as $mode) {
+            $sql = $this->currentSql($mode, v2: true);
+            $start = (int) strpos($sql, 'WHERE g.active <> 1 AND g.backfill <> 1');
+            $branch = substr($sql, (int) strrpos(substr($sql, 0, $start), 'SELECT STRAIGHT_JOIN'));
+            $branch = substr($branch, 0, (int) strpos($branch, 'UNION ALL'));
+
+            self::assertStringContainsString('FROM (SELECT dg.groups_id FROM (SELECT DISTINCT groups_id FROM collections) dg', $branch, $mode);
+            self::assertStringContainsString('INNER JOIN usenet_groups g ON g.id = dg.groups_id', $branch, $mode);
+            self::assertStringContainsString(
+                'INNER JOIN collections c FORCE INDEX (ix_collections_release_stage0) ON c.groups_id = ig.groups_id',
+                $branch,
+                $mode,
+            );
+            self::assertStringNotContainsString('FROM usenet_groups g', $sql, $mode);
             self::assertSame(1, substr_count($sql, 'ix_collections_release_stage0'), $mode);
         }
     }
@@ -218,9 +243,9 @@ final class PipelineSnapshotSchedulableBinariesQueryTest extends TestCase
         }
     }
 
-    private function currentSql(string $mode = 'walk'): string
+    private function currentSql(string $mode = 'walk', ?bool $v2 = null): string
     {
-        return PipelineSnapshotRepository::schedulableBinariesSql($mode);
+        return PipelineSnapshotRepository::schedulableBinariesSql($mode, $v2);
     }
 
     /** @return array<string, int> */
