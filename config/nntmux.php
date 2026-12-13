@@ -514,6 +514,10 @@ return [
         'database_soft_breach_consecutive' => min(10, max(1, (int) filter_var(env('NNTMUX_ORCHESTRATOR_DB_SOFT_BREACH_CONSECUTIVE'), FILTER_VALIDATE_INT, ['options' => ['default' => 2]]))),
         'database_current_wait_hard_seconds' => min(300, max(15, (int) env('NNTMUX_ORCHESTRATOR_DB_CURRENT_WAIT_HARD_SECONDS', 30))),
         'database_profile_stable_seconds' => min(600, max(30, (int) env('NNTMUX_ORCHESTRATOR_DB_PROFILE_STABLE_SECONDS', 120))),
+        // it10 snapshot rewrite: the inactive-group branch driven from the
+        // distinct group ids in collections, and collections_backlog folded
+        // into the sc pass. Same numbers; false restores the previous form.
+        'snapshot_v2' => filter_var(env('NNTMUX_ORCHESTRATOR_SNAPSHOT_V2', true), FILTER_VALIDATE_BOOL),
         // Form of the snapshot's oldest_binary_age term: 'walk' (ordered range
         // walk, ~3 ms) or 'legacy' (v317 single-pass MIN join, ~2 s). Blank or
         // anything else means walk. legacy is the no-image rollback.

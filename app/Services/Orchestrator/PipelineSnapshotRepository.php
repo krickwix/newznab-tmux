@@ -47,12 +47,7 @@ class PipelineSnapshotRepository
                             FROM binaries b INNER JOIN collections c ON c.id = b.collections_id
                             WHERE b.partcheck = 0 AND c.filecheck NOT IN (0, 1, 2, 15, 16)
                         UNION ALL
-                        SELECT STRAIGHT_JOIN COUNT(*) AS pending, COALESCE(SUM(b.currentparts), 0) AS parts
-                            FROM usenet_groups g
-                            INNER JOIN collections c FORCE INDEX (ix_collections_release_stage0) ON c.groups_id = g.id
-                            INNER JOIN binaries b ON b.collections_id = c.id
-                            WHERE g.active <> 1 AND g.backfill <> 1
-                              AND c.filecheck IN (0, 1, 2, 15, 16) AND b.partcheck = 0
+                        {inactive_groups_branch}
                         UNION ALL
                         SELECT STRAIGHT_JOIN COUNT(*) AS pending, COALESCE(SUM(b.currentparts), 0) AS parts
                             FROM (SELECT dg.groups_id FROM (SELECT DISTINCT groups_id FROM collections) dg
@@ -61,6 +56,65 @@ class PipelineSnapshotRepository
                             INNER JOIN collections c ON c.groups_id = og.groups_id
                             INNER JOIN binaries b ON b.collections_id = c.id
                             WHERE c.filecheck IN (0, 1, 2, 15, 16) AND b.partcheck = 0) AS x) AS xb';
+
+    /**
+     * The inactive-group branch of `xb` before snapshot v2: STRAIGHT_JOIN
+     * from usenet_groups, one probe into ix_collections_release_stage0 for
+     * each of the ~111k inactive groups, almost all of which hold nothing
+     * (202 ms of the 1.1 s statement on 2026-12-13, 0 rows).
+     */
+    private const string INACTIVE_GROUPS_BRANCH_V1_SQL = 'SELECT STRAIGHT_JOIN COUNT(*) AS pending, COALESCE(SUM(b.currentparts), 0) AS parts
+                            FROM usenet_groups g
+                            INNER JOIN collections c FORCE INDEX (ix_collections_release_stage0) ON c.groups_id = g.id
+                            INNER JOIN binaries b ON b.collections_id = c.id
+                            WHERE g.active <> 1 AND g.backfill <> 1
+                              AND c.filecheck IN (0, 1, 2, 15, 16) AND b.partcheck = 0';
+
+    /**
+     * Snapshot v2 (it10): the same rows, driven like the orphan branch from
+     * the distinct group ids that actually hold collections (a loose index
+     * scan over ~15 values), so only the inactive groups with collections
+     * are probed. usenet_groups.id is the primary key, so each collection
+     * still joins at most one group row and is counted once, exactly as v1.
+     */
+    private const string INACTIVE_GROUPS_BRANCH_V2_SQL = 'SELECT STRAIGHT_JOIN COUNT(*) AS pending, COALESCE(SUM(b.currentparts), 0) AS parts
+                            FROM (SELECT dg.groups_id FROM (SELECT DISTINCT groups_id FROM collections) dg
+                                    INNER JOIN usenet_groups g ON g.id = dg.groups_id
+                                    WHERE g.active <> 1 AND g.backfill <> 1) ig
+                            INNER JOIN collections c FORCE INDEX (ix_collections_release_stage0) ON c.groups_id = ig.groups_id
+                            INNER JOIN binaries b ON b.collections_id = c.id
+                            WHERE c.filecheck IN (0, 1, 2, 15, 16) AND b.partcheck = 0';
+
+    /**
+     * capture()'s `sc` pass before snapshot v2. collections_backlog was a
+     * separate scalar COUNT over the same collections rows (120 ms).
+     */
+    private const string COLLECTIONS_BACKLOG_V1_SQL = '(SELECT COUNT(*) FROM collections WHERE filecheck IN (0, 1, 2, 15, 16))';
+
+    private const string SCHEDULABLE_COLLECTIONS_V1_SQL = '(SELECT COALESCE(SUM(c.filecheck IN (0, 1, 2, 15, 16)), 0) AS schedulable_collections_backlog,
+                    COALESCE(SUM(c.filecheck = 3), 0) AS ready_collections,
+                    COALESCE(TIMESTAMPDIFF(SECOND, MIN(CASE WHEN c.filecheck IN (0, 1, 2, 15, 16) THEN c.dateadded END), NOW()), 0) AS oldest_collection_age,
+                    COALESCE(TIMESTAMPDIFF(SECOND, MIN(CASE WHEN c.filecheck = 3 THEN c.dateadded END), NOW()), 0) AS oldest_release_age
+                FROM collections c INNER JOIN usenet_groups g ON g.id = c.groups_id
+                WHERE c.filecheck IN (0, 1, 2, 3, 15, 16) AND (g.active = 1 OR g.backfill = 1)) AS sc';
+
+    /**
+     * Snapshot v2 (it10): collections_backlog folded into the `sc` pass.
+     *
+     * The group filter moves from the WHERE into the aggregates, and the
+     * join becomes a LEFT JOIN so rows of inactive and missing groups are
+     * still read once for collections_backlog, which never had a group
+     * filter. The COALESCE(..., 0) = 1 test is exactly the old WHERE: a
+     * missing group row (no foreign key on collections.groups_id) gives
+     * NULL, which the INNER JOIN dropped and the WHERE rejected.
+     */
+    private const string SCHEDULABLE_COLLECTIONS_V2_SQL = '(SELECT COALESCE(SUM(c.filecheck IN (0, 1, 2, 15, 16)), 0) AS collections_backlog,
+                    COALESCE(SUM(c.filecheck IN (0, 1, 2, 15, 16) AND COALESCE(g.active = 1 OR g.backfill = 1, 0) = 1), 0) AS schedulable_collections_backlog,
+                    COALESCE(SUM(c.filecheck = 3 AND COALESCE(g.active = 1 OR g.backfill = 1, 0) = 1), 0) AS ready_collections,
+                    COALESCE(TIMESTAMPDIFF(SECOND, MIN(CASE WHEN c.filecheck IN (0, 1, 2, 15, 16) AND COALESCE(g.active = 1 OR g.backfill = 1, 0) = 1 THEN c.dateadded END), NOW()), 0) AS oldest_collection_age,
+                    COALESCE(TIMESTAMPDIFF(SECOND, MIN(CASE WHEN c.filecheck = 3 AND COALESCE(g.active = 1 OR g.backfill = 1, 0) = 1 THEN c.dateadded END), NOW()), 0) AS oldest_release_age
+                FROM collections c LEFT JOIN usenet_groups g ON g.id = c.groups_id
+                WHERE c.filecheck IN (0, 1, 2, 3, 15, 16)) AS sc';
 
     /**
      * oldest_binary_age, walk form (default): one range walk of
@@ -93,13 +147,60 @@ class PipelineSnapshotRepository
      * Anything else is walk, so a typo cannot silently select a form nobody
      * asked for; legacy is the no-image rollback.
      */
-    public static function schedulableBinariesSql(?string $mode = null): string
+    public static function schedulableBinariesSql(?string $mode = null, ?bool $v2 = null): string
     {
         $mode ??= (string) config('nntmux.orchestrator.oldest_binary_age_mode', 'walk');
+        $head = strtr(self::SCHEDULABLE_BINARIES_HEAD_SQL, [
+            '{inactive_groups_branch}' => ($v2 ?? self::snapshotV2())
+                ? self::INACTIVE_GROUPS_BRANCH_V2_SQL
+                : self::INACTIVE_GROUPS_BRANCH_V1_SQL,
+        ]);
 
-        return self::SCHEDULABLE_BINARIES_HEAD_SQL.(strtolower(trim($mode)) === 'legacy'
+        return $head.(strtolower(trim($mode)) === 'legacy'
             ? self::OLDEST_BINARY_AGE_LEGACY_SQL
             : self::OLDEST_BINARY_AGE_WALK_SQL);
+    }
+
+    /**
+     * NNTMUX_ORCHESTRATOR_SNAPSHOT_V2 (default true): the it10 rewrite of the
+     * inactive-group branch and the collections_backlog fold. false is the
+     * no-image rollback to the statement shipped before it.
+     */
+    public static function snapshotV2(): bool
+    {
+        return (bool) config('nntmux.orchestrator.snapshot_v2', true);
+    }
+
+    /**
+     * capture()'s pipeline statement, hoisted so the v1/v2 equivalence test
+     * can run both forms over one fixture. $pausedClause binds one `?` per
+     * paused group name. See the comment in captureSnapshot().
+     */
+    public static function pipelineSql(string $pausedClause, int $currentGroupMaxLag, ?bool $v2 = null, ?string $mode = null): string
+    {
+        $v2 ??= self::snapshotV2();
+
+        return 'SELECT
+            '.($v2 ? 'sc.collections_backlog' : self::COLLECTIONS_BACKLOG_V1_SQL.' AS collections_backlog').',
+            sb.binaries_backlog,
+            sb.schedulable_parts_backlog,
+            sb.schedulable_binaries_backlog,
+            sc.schedulable_collections_backlog,
+            sc.ready_collections,
+            sc.ready_collections AS releases_backlog,
+            (SELECT COUNT(*) FROM releases) AS release_total,
+            nz.nzbs_backlog,
+            sb.oldest_binary_age,
+            sc.oldest_collection_age,
+            sc.oldest_release_age,
+            nz.oldest_nzb_age,
+            NOT EXISTS(SELECT 1 FROM usenet_groups g LEFT JOIN short_groups s ON s.name = g.name
+                WHERE g.active = 1'.$pausedClause.' AND (s.name IS NULL OR CAST(s.last_record AS SIGNED) - CAST(g.last_record AS SIGNED) > '.$currentGroupMaxLag.')) AS current_groups
+            FROM '.self::schedulableBinariesSql($mode, $v2).'
+            CROSS JOIN '.($v2 ? self::SCHEDULABLE_COLLECTIONS_V2_SQL : self::SCHEDULABLE_COLLECTIONS_V1_SQL).'
+            CROSS JOIN (SELECT COUNT(*) AS nzbs_backlog,
+                    COALESCE(TIMESTAMPDIFF(SECOND, MIN(adddate), NOW()), 0) AS oldest_nzb_age
+                FROM releases WHERE nzbstatus = 0) AS nz';
     }
 
     private readonly BackfillTargetSelector $targets;
@@ -367,32 +468,14 @@ class PipelineSnapshotRepository
         // separate passes over a table being written to, so a few rows can
         // land between them. Without the clamp an unsigned underflow would
         // report a nonsensical backlog to the gates.
-        $pipeline = DB::selectOne('SELECT
-            (SELECT COUNT(*) FROM collections WHERE filecheck IN (0, 1, 2, 15, 16)) AS collections_backlog,
-            sb.binaries_backlog,
-            sb.schedulable_parts_backlog,
-            sb.schedulable_binaries_backlog,
-            sc.schedulable_collections_backlog,
-            sc.ready_collections,
-            sc.ready_collections AS releases_backlog,
-            (SELECT COUNT(*) FROM releases) AS release_total,
-            nz.nzbs_backlog,
-            sb.oldest_binary_age,
-            sc.oldest_collection_age,
-            sc.oldest_release_age,
-            nz.oldest_nzb_age,
-            NOT EXISTS(SELECT 1 FROM usenet_groups g LEFT JOIN short_groups s ON s.name = g.name
-                WHERE g.active = 1'.$pausedClause.' AND (s.name IS NULL OR CAST(s.last_record AS SIGNED) - CAST(g.last_record AS SIGNED) > '.$this->currentGroupMaxLag().')) AS current_groups
-            FROM '.self::schedulableBinariesSql().'
-            CROSS JOIN (SELECT COALESCE(SUM(c.filecheck IN (0, 1, 2, 15, 16)), 0) AS schedulable_collections_backlog,
-                    COALESCE(SUM(c.filecheck = 3), 0) AS ready_collections,
-                    COALESCE(TIMESTAMPDIFF(SECOND, MIN(CASE WHEN c.filecheck IN (0, 1, 2, 15, 16) THEN c.dateadded END), NOW()), 0) AS oldest_collection_age,
-                    COALESCE(TIMESTAMPDIFF(SECOND, MIN(CASE WHEN c.filecheck = 3 THEN c.dateadded END), NOW()), 0) AS oldest_release_age
-                FROM collections c INNER JOIN usenet_groups g ON g.id = c.groups_id
-                WHERE c.filecheck IN (0, 1, 2, 3, 15, 16) AND (g.active = 1 OR g.backfill = 1)) AS sc
-            CROSS JOIN (SELECT COUNT(*) AS nzbs_backlog,
-                    COALESCE(TIMESTAMPDIFF(SECOND, MIN(adddate), NOW()), 0) AS oldest_nzb_age
-                FROM releases WHERE nzbstatus = 0) AS nz', $pausedGroups);
+        //
+        // Snapshot v2 (NNTMUX_ORCHESTRATOR_SNAPSHOT_V2, default true; it10)
+        // drives the inactive-group branch from the distinct group ids in
+        // collections instead of probing all ~111k inactive groups (~200 ms),
+        // and folds collections_backlog into the `sc` pass instead of a
+        // second scan of the same rows (~120 ms). Same numbers; pinned by
+        // PipelineSnapshotV2QueryTest.
+        $pipeline = DB::selectOne(self::pipelineSql($pausedClause, $this->currentGroupMaxLag()), $pausedGroups);
         $statusRows = DB::select("SHOW GLOBAL STATUS WHERE Variable_name IN ('Innodb_deadlocks', 'Innodb_row_lock_current_waits', 'Innodb_row_lock_waits')");
         $status = [];
         foreach ($statusRows as $row) {
