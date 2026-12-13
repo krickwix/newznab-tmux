@@ -81,6 +81,9 @@ class BinariesService
 
     private int $headersBlackListed = 0;
 
+    /** Per-article junk flagged by HeaderParser (dropped only in enforce mode). */
+    private int $headersJunkFiltered = 0;
+
     private int $invalidDate = 0;
 
     /**
@@ -375,7 +378,7 @@ class BinariesService
         $this->groupMySQL = $groupMySQL;
         $this->last = $last;
         $this->first = $first;
-        $this->notYEnc = $this->headersBlackListed = $this->invalidDate = 0;
+        $this->notYEnc = $this->headersBlackListed = $this->invalidDate = $this->headersJunkFiltered = 0;
         $this->headersReceived = [];
         $this->bodyPreambleStats = [];
         $this->bodyPreambleProbeRequired = [];
@@ -429,6 +432,7 @@ class BinariesService
         $this->headersReceived = $parseResult['received'] ?? [];
         $this->notYEnc = $parseResult['notYEnc'];
         $this->headersBlackListed = $parseResult['blacklisted'];
+        $this->headersJunkFiltered = (int) ($parseResult['junkFiltered'] ?? 0);
         $this->invalidDate = $parseResult['invalidDate'];
 
         // A batch where (nearly) every article has an unparseable date is a protocol fault, not a
@@ -1303,6 +1307,7 @@ class BinariesService
                 ' received='.\count($this->headersReceived).
                 ' not_yenc='.$this->notYEnc.
                 ' blacklisted='.$this->headersBlackListed.
+                ' junk_filtered='.$this->headersJunkFiltered.
                 ' invalid_date='.$this->invalidDate.
                 ' sample='.implode(',', $sample),
                 __FUNCTION__,
@@ -1495,7 +1500,7 @@ class BinariesService
         cli()->primary(
             'Received '.\count($this->headersReceived).
             ' articles of '.number_format($this->last - $this->first + 1).' requested, '.
-            $this->headersBlackListed.' blacklisted, '.$this->notYEnc.' not yEnc, '.
+            $this->headersBlackListed.' blacklisted, '.$this->headersJunkFiltered.' junk-flagged, '.$this->notYEnc.' not yEnc, '.
             $this->invalidDate.' invalid date.'
         );
 
