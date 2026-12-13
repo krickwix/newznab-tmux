@@ -10,6 +10,7 @@ use App\Services\Distributed\DistributedJobCatalog;
 use App\Services\Nzb\NzbService;
 use App\Services\Orchestrator\WorkerControlPolicy;
 use App\Services\Orchestrator\WorkerControlStateStore;
+use App\Services\Search\Support\SearchIndexBreaker;
 use Illuminate\Redis\Connections\PhpRedisConnection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -108,6 +109,7 @@ class NntmuxPrometheusMetrics
         private readonly MetricsRenderCache $renderCache = new MetricsRenderCache,
         private readonly SlowGaugeCache $slowGaugeCache = new SlowGaugeCache,
         private readonly IngestJunkFilterTelemetry $junkFilterTelemetry = new IngestJunkFilterTelemetry,
+        private readonly SearchIndexBreaker $searchIndexBreaker = new SearchIndexBreaker,
     ) {}
 
     private function schemaCached(string $key, callable $probe): bool
@@ -220,6 +222,7 @@ class NntmuxPrometheusMetrics
                 $this->workerTelemetryMetrics(),
                 $this->splitCollectionTelemetryMetrics(),
                 $this->junkFilterTelemetryMetrics(),
+                $this->searchIndexMetrics(),
                 $this->lockMetrics(),
             );
             $lines[] = 'nntmux_metric_scrape_success 1';
@@ -1431,6 +1434,42 @@ class NntmuxPrometheusMetrics
         }
 
         return $lines;
+    }
+
+    /**
+     * Release search-table health from the missing-table breaker. One series
+     * per label set: the table label is the single configured releases index.
+     *
+     * @return list<string>
+     */
+    private function searchIndexMetrics(): array
+    {
+        if ((string) config('search.default', 'manticore') !== 'manticore') {
+            return [];
+        }
+
+        $table = (string) config('search.drivers.manticore.indexes.releases', 'releases_rt');
+        $snapshot = $this->searchIndexBreaker->snapshot($table);
+        if (! $snapshot['available']) {
+            return [];
+        }
+
+        $failed = 0;
+        try {
+            $failed = (int) Cache::get('search:index:failures:releases', 0);
+        } catch (Throwable) {
+            // Counter only.
+        }
+
+        return [
+            '# HELP nntmux_search_index_available Whether the search table is served (0 while the missing-table breaker is tripped).',
+            '# TYPE nntmux_search_index_available gauge',
+            $this->metric('nntmux_search_index_available', $snapshot['tripped'] ? 0 : 1, ['table' => $table]),
+            '# HELP nntmux_search_index_reindex_total Release index writes that failed, or were skipped while the table was missing, since the cache counters were created.',
+            '# TYPE nntmux_search_index_reindex_total counter',
+            $this->metric('nntmux_search_index_reindex_total', $failed, ['table' => $table, 'outcome' => 'failed']),
+            $this->metric('nntmux_search_index_reindex_total', $snapshot['skipped'], ['table' => $table, 'outcome' => 'skipped']),
+        ];
     }
 
     /**
