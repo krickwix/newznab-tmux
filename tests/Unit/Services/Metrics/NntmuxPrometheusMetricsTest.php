@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Tests\Unit\Services\Metrics;
 
 use App\Models\Category;
+use App\Services\Binaries\HeaderParser;
+use App\Services\BlacklistService;
 use App\Services\Distributed\DistributedJobCatalog;
 use App\Services\Metrics\DistributedWorkerTelemetry;
 use App\Services\Metrics\IngestJunkFilterTelemetry;
@@ -842,6 +844,86 @@ class NntmuxPrometheusMetricsTest extends TestCase
         self::assertStringContainsString('nntmux_ingest_junk_filtered_total{group="other",mode="shadow",rule="invalid_poster_bigset"} 0', $output);
         // 4 rules x (allowlist + other) x 2 modes.
         self::assertSame(16, substr_count($output, "\nnntmux_ingest_junk_filtered_total{"));
+    }
+
+    /**
+     * Prod v326 (2026-12-13 07:21 UTC): ENFORCE_GROUPS=boneless,aviation was
+     * set on nntmux-worker-binaries only. The worker recorded 87,680
+     * invalid_poster_bigset shadow articles under the aviation key, but the
+     * nntmux-metrics pod (allowlist = boneless) never read it, so the series
+     * did not exist. The exporter must also export groups the writers
+     * registered.
+     */
+    public function test_junk_filter_exports_groups_the_writer_allowlisted_when_the_exporter_env_lacks_them(): void
+    {
+        config(['nntmux.distributed_lock_store' => 'array']);
+        Cache::store('array')->flush();
+        IngestJunkFilterTelemetry::resetRegistrationMemo();
+
+        // Writer side (binaries worker env).
+        $headers = [];
+        for ($i = 0; $i < 40; $i++) {
+            $token = substr(strtr(base64_encode(random_bytes(24)), '+/=', 'aBc'), 0, 28);
+            $headers[] = [
+                'Number' => (string) (355881700 + $i),
+                'Subject' => $token.' yEnc ('.random_int(1, 7490).'/7490)',
+                'From' => 'd194def82cd49752 <8ec2149a80dd8e977ad7f824860c1a30@invalid.invalid>',
+                'Date' => 'Sun, 13 Dec 2026 07:16:23 +0000',
+                'Message-ID' => '<'.$i.'@example>',
+                'Bytes' => 740315,
+            ];
+        }
+        $blacklist = new class extends BlacklistService
+        {
+            public function isBlackListed(array $msg, string $groupName): bool
+            {
+                return false;
+            }
+        };
+        $parser = new HeaderParser($blacklist, null, 'enforce', 5, ['alt.binaries.boneless', 'a.b.multimedia.aviation'], new IngestJunkFilterTelemetry, 'enforce', null, 'shadow');
+        $result = $parser->parse($headers, 'a.b.multimedia.aviation');
+        self::assertSame(['invalid_poster_bigset' => 40], $result['junkFilteredByRule']);
+
+        // Exporter side (nntmux-metrics env: allowlist unset => boneless).
+        config(['nntmux.ingest_junk_filter_enforce_groups' => ['alt.binaries.boneless']]);
+        $metrics = new NntmuxPrometheusMetrics(
+            new DistributedWorkerTelemetry,
+            new DistributedJobCatalog,
+            new SplitCollectionTelemetry,
+            junkFilterTelemetry: new IngestJunkFilterTelemetry,
+        );
+        $method = (new ReflectionClass($metrics))->getMethod('junkFilterTelemetryMetrics');
+        $output = implode("\n", $method->invoke($metrics));
+
+        self::assertStringContainsString('nntmux_ingest_junk_filtered_total{group="a.b.multimedia.aviation",mode="shadow",rule="invalid_poster_bigset"} 40', $output);
+        self::assertStringContainsString('nntmux_ingest_junk_filtered_total{group="alt.binaries.boneless",mode="shadow",rule="invalid_poster_bigset"} 0', $output);
+        // 4 rules x (boneless + aviation + other) x 2 modes.
+        self::assertSame(24, substr_count($output, "\nnntmux_ingest_junk_filtered_total{"));
+    }
+
+    public function test_junk_filter_group_registry_is_bounded_and_never_holds_other(): void
+    {
+        config(['nntmux.distributed_lock_store' => 'array']);
+        Cache::store('array')->flush();
+        IngestJunkFilterTelemetry::resetRegistrationMemo();
+        $telemetry = new IngestJunkFilterTelemetry;
+
+        $telemetry->record('other', 'shadow', 3);
+        for ($i = 0; $i < IngestJunkFilterTelemetry::MAX_LABELLED_GROUPS + 5; $i++) {
+            $telemetry->record(\sprintf('alt.binaries.g%02d', $i), 'shadow', 1);
+        }
+        $telemetry->record('Alt.Binaries.G00', 'shadow', 1);
+        Cache::store('array')->forever('metrics:ingest_junk_filter:groups', array_merge(
+            Cache::store('array')->get('metrics:ingest_junk_filter:groups'),
+            ['other', 'bad group!', 42],
+        ));
+
+        $groups = $telemetry->registeredGroups();
+        self::assertCount(IngestJunkFilterTelemetry::MAX_LABELLED_GROUPS, $groups);
+        self::assertNotContains('other', $groups);
+        self::assertNotContains('bad group!', $groups);
+        self::assertContains('alt.binaries.g00', $groups);
+        self::assertNotContains(\sprintf('alt.binaries.g%02d', IngestJunkFilterTelemetry::MAX_LABELLED_GROUPS), $groups);
     }
 
     public function test_build_and_nzb_worker_config_are_exported_without_dynamic_labels(): void
