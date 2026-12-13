@@ -32,6 +32,12 @@ final class PartHandler
     /** @var array<string, mixed> Part numbers that failed to insert */
     private array $failedPartNumbers = [];
 
+    /** @var array<int, array{0:int,1:int}> binaries id => [rows inserted, bytes inserted], exact */
+    private array $insertedTally = [];
+
+    /** @var array<int, true> binaries in a statement whose INSERT IGNORE dropped some rows */
+    private array $ambiguousTally = [];
+
     private int $chunkSize;
 
     /** @phpstan-ignore property.onlyWritten */
@@ -54,6 +60,8 @@ final class PartHandler
         $this->insertedPartNumbers = [];
         $this->insertedParts = [];
         $this->failedPartNumbers = [];
+        $this->insertedTally = [];
+        $this->ambiguousTally = [];
     }
 
     /**
@@ -194,6 +202,7 @@ final class PartHandler
 
                 $inserted = (int) DB::affectingStatement($sql, $bindings);
                 $totalInserted += $inserted;
+                $this->tallyInserted($chunk, $inserted);
                 if ($this->trackInsertedParts && $inserted > 0) {
                     $candidates = [];
                     foreach ($chunk as $row) {
@@ -271,6 +280,44 @@ final class PartHandler
         }
 
         return $keys;
+    }
+
+    /**
+     * Per-binary rows this statement inserted, for the incremental recount.
+     * The affected-row count is per statement: when it equals the rows sent
+     * (or is 0), every row's fate is known; otherwise the dropped duplicates
+     * cannot be placed, and every binary of the statement is marked
+     * ambiguous so it gets an exact count.
+     *
+     * @param  list<array<string, mixed>>  $chunk
+     */
+    private function tallyInserted(array $chunk, int $inserted): void
+    {
+        $known = $inserted === \count($chunk) || $inserted === 0;
+        foreach ($chunk as $row) {
+            $binaryId = (int) $row['binaries_id'];
+            if (! $known) {
+                $this->ambiguousTally[$binaryId] = true;
+
+                continue;
+            }
+            $this->insertedTally[$binaryId] ??= [0, 0];
+            if ($inserted > 0) {
+                $this->insertedTally[$binaryId][0]++;
+                $this->insertedTally[$binaryId][1] += (int) $row['size'];
+            }
+        }
+    }
+
+    /**
+     * Rows inserted per binary since reset(), for binaries whose every
+     * statement had a known outcome. Ambiguous binaries are left out.
+     *
+     * @return array<int, array{0:int,1:int}> binaries id => [parts, bytes]
+     */
+    public function insertedPartTally(): array
+    {
+        return array_diff_key($this->insertedTally, $this->ambiguousTally);
     }
 
     private function partKey(int $binaryId, int $number): string
