@@ -62,8 +62,19 @@ final class HeaderStorageService
      */
     private int $overflowSkippedHeaders = 0;
 
+    /**
+     * The part of overflowSkippedHeaders cut by BinaryHandler's in-batch limit:
+     * headers of a binary whose DB counter was still under the limit when the
+     * chunk started. Non-zero means one runaway binary was being fed faster
+     * than the recount could raise its counter.
+     */
+    private int $inBatchCappedHeaders = 0;
+
     /** @var array<int, true> */
     private array $overflowedBinaryIds = [];
+
+    /** @var array<int, true> */
+    private array $inBatchOverflowedBinaryIds = [];
 
     public function __construct(
         ?CollectionHandler $collectionHandler = null,
@@ -108,7 +119,9 @@ final class HeaderStorageService
         $this->partCounterKeyedHeaders = 0;
         $this->rekeyedHeaders = 0;
         $this->overflowSkippedHeaders = 0;
+        $this->inBatchCappedHeaders = 0;
         $this->overflowedBinaryIds = [];
+        $this->inBatchOverflowedBinaryIds = [];
 
         // Use the dedicated header chunk size, NOT partsChunkSize. The latter
         // controls single-row part flushes and is normally much larger; using
@@ -166,17 +179,36 @@ final class HeaderStorageService
         return $this->overflowSkippedHeaders;
     }
 
+    /** Headers of the last store() call cut by the in-batch overflow limit. */
+    public function inBatchCappedHeaders(): int
+    {
+        return $this->inBatchCappedHeaders;
+    }
+
+    /** @return list<int> binaries that crossed the overflow limit inside the last store() call */
+    public function inBatchOverflowedBinaryIds(): array
+    {
+        return array_keys($this->inBatchOverflowedBinaryIds);
+    }
+
     private function reportOverflowSkips(string $groupName): void
     {
         if ($this->overflowSkippedHeaders === 0) {
             return;
         }
 
-        Log::info('ingest skipped headers for overflowed binaries', [
+        $context = [
             'group' => $groupName,
             'headers' => $this->overflowSkippedHeaders,
             'binaries' => array_keys($this->overflowedBinaryIds),
-        ]);
+        ];
+        // Only when it happened, so the long-standing line keeps its shape.
+        if ($this->inBatchCappedHeaders > 0) {
+            $context['in_batch_capped_headers'] = $this->inBatchCappedHeaders;
+            $context['in_batch_binaries'] = array_keys($this->inBatchOverflowedBinaryIds);
+        }
+
+        Log::info('ingest skipped headers for overflowed binaries', $context);
     }
 
     /**
@@ -482,6 +514,10 @@ final class HeaderStorageService
         foreach ($this->binaryHandler->getOverflowedBinaryIds() as $binaryId) {
             $this->overflowedBinaryIds[$binaryId] = true;
         }
+        foreach ($this->binaryHandler->getInBatchOverflowedBinaryIds() as $binaryId) {
+            $this->inBatchOverflowedBinaryIds[$binaryId] = true;
+        }
+        $this->inBatchCappedHeaders += \count($this->binaryHandler->getInBatchCappedIndexes());
 
         foreach ($binaryRecords as $index => $record) {
             $header = $record['header'];
@@ -504,7 +540,9 @@ final class HeaderStorageService
 
         return [
             'collections' => array_values(array_unique(array_map('intval', $collectionIds))),
-            'binaries' => array_values(array_unique(array_map('intval', $binaryIds))),
+            // Skipped headers keep their binary id (for the ordinal check);
+            // only binaries that actually received parts are attributed.
+            'binaries' => array_values(array_unique(array_map('intval', array_diff_key($binaryIds, $overflowSkipped)))),
         ];
     }
 

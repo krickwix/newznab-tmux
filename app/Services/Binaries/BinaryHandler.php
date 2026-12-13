@@ -55,6 +55,28 @@ final class BinaryHandler
     /** @var array<int, true> Header indexes skipped because their binary overflowed */
     private array $overflowSkippedIndexes = [];
 
+    /**
+     * Binaries that crossed the overflow limit INSIDE this batch: their DB
+     * counter was still under it, but the headers of this batch alone pushed
+     * them over. The parts taken before the limit are kept and recounted, so
+     * the next batch sees the raised counter and skips the binary outright.
+     *
+     * @var array<int, true>
+     */
+    private array $inBatchOverflowedBinaryIds = [];
+
+    /** @var array<int, true> Header indexes skipped by the in-batch limit (subset of overflowSkippedIndexes) */
+    private array $inBatchCappedIndexes = [];
+
+    /** @var array<int, array{0: int, 1: int}> binary id => [currentparts as read, totalparts] */
+    private array $partBudgets = [];
+
+    /** @var array<int, int> binary id => parts attributed in this batch */
+    private array $batchPartCounts = [];
+
+    /** Recount ids dropped because the binary already overflowed (process lifetime). */
+    private int $recountOverflowSkips = 0;
+
     public function __construct(private ?DeferredPartRecounts $deferredRecounts = null) {}
 
     /**
@@ -82,12 +104,18 @@ final class BinaryHandler
         $this->articles = [];
         $this->overflowedBinaryIds = [];
         $this->overflowSkippedIndexes = [];
+        $this->inBatchOverflowedBinaryIds = [];
+        $this->inBatchCappedIndexes = [];
+        $this->partBudgets = [];
+        $this->batchPartCounts = [];
     }
 
     /**
      * Header indexes from the last getOrCreateBinaries() call that resolved to
-     * an overflowed binary. They are absent from its result on purpose and
-     * must be counted as skipped, not failed.
+     * an overflowed binary. They keep their binary id in its result, so the
+     * ordinal check (CollectionFileNumberAllocator::assertOrdinalsHeld()) still
+     * sees which row they resolved to, but callers must check this set first:
+     * no part may be written for them, and they count as skipped, not failed.
      *
      * @return array<int, true>
      */
@@ -96,10 +124,32 @@ final class BinaryHandler
         return $this->overflowSkippedIndexes;
     }
 
-    /** @return list<int> */
+    /**
+     * The subset of getOverflowSkippedIndexes() skipped by the in-batch limit.
+     *
+     * @return array<int, true>
+     */
+    public function getInBatchCappedIndexes(): array
+    {
+        return $this->inBatchCappedIndexes;
+    }
+
+    /** @return list<int> every binary skipped in this batch, by DB counter or in-batch limit */
     public function getOverflowedBinaryIds(): array
     {
-        return array_keys($this->overflowedBinaryIds);
+        return array_keys($this->overflowedBinaryIds + $this->inBatchOverflowedBinaryIds);
+    }
+
+    /** @return list<int> binaries that crossed the limit inside this batch */
+    public function getInBatchOverflowedBinaryIds(): array
+    {
+        return array_keys($this->inBatchOverflowedBinaryIds);
+    }
+
+    /** Recount ids dropped because their binary had already overflowed. */
+    public function recountOverflowSkips(): int
+    {
+        return $this->recountOverflowSkips;
     }
 
     public static function isOverflowed(int $currentParts, int $totalParts): bool
@@ -257,12 +307,16 @@ final class BinaryHandler
 
                 if (isset($this->overflowedBinaryIds[$binaryId])) {
                     foreach ($indexesByArticleKey[$articleKey] ?? [] as $index) {
+                        $resolved[$index] = $binaryId;
                         $this->overflowSkippedIndexes[$index] = true;
                     }
 
                     continue;
                 }
 
+                // A binary inserted by this batch was not in either lookup:
+                // it starts at zero parts against the header's declared count.
+                $this->partBudgets[$binaryId] ??= [0, (int) $row['totalparts']];
                 $this->touchedBinaryIds[$binaryId] = true;
 
                 $this->articles[$articleKey] = [
@@ -289,7 +343,43 @@ final class BinaryHandler
             ]);
         }
 
+        $this->capPartsWithinBatch($resolved);
+
         return $resolved;
+    }
+
+    /**
+     * The DB guard reads currentparts, which only the post-commit recount
+     * raises, and which a deferred (SKIP LOCKED) recount can leave stale for
+     * minutes. Without this, one chunk could still pile any number of parts
+     * onto a binary whose counter was under the limit when the chunk started.
+     * Counting per binary across the batch, in header order, lets parts in up
+     * to the limit and skips the rest. The part that reaches the limit is kept
+     * on purpose: the recount then lifts currentparts to the limit, and from
+     * the next batch on the DB guard skips the binary and the recount drops it.
+     *
+     * @param  array<int, int>  $resolved  binary id keyed by header index
+     */
+    private function capPartsWithinBatch(array $resolved): void
+    {
+        ksort($resolved, SORT_NUMERIC);
+        foreach ($resolved as $index => $binaryId) {
+            if (isset($this->overflowSkippedIndexes[$index]) || ! isset($this->partBudgets[$binaryId])) {
+                continue;
+            }
+
+            [$currentParts, $totalParts] = $this->partBudgets[$binaryId];
+            $taken = $this->batchPartCounts[$binaryId] ?? 0;
+            if (self::isOverflowed($currentParts + $taken, $totalParts)) {
+                $this->overflowSkippedIndexes[$index] = true;
+                $this->inBatchCappedIndexes[$index] = true;
+                $this->inBatchOverflowedBinaryIds[$binaryId] = true;
+
+                continue;
+            }
+
+            $this->batchPartCounts[$binaryId] = $taken + 1;
+        }
     }
 
     /**
@@ -397,6 +487,7 @@ final class BinaryHandler
     {
         $resolved = [];
         foreach ($this->selectBinaryRowsByFileNumber($rows) as $row) {
+            $this->noteOverflow($row);
             $resolved[$this->binaryFileLookupKey((int) $row->collections_id, (int) $row->filenumber)] = (int) $row->id;
         }
 
@@ -404,15 +495,24 @@ final class BinaryHandler
     }
 
     /**
-     * Only an identity (hash) match can mark a binary overflowed: a file-number
-     * match may be a different file sharing the ordinal, and skipping it would
-     * hide the collision CollectionFileNumberAllocator::assertOrdinalsHeld()
-     * exists to raise.
+     * Both lookups mark a binary overflowed. A file-number match used to be
+     * exempt, so a repost flood whose articles each carry a different poster
+     * (ngPost randomises From by default) never matched by hash: every article
+     * folded into the first file's row through (collections_id, filenumber) and
+     * the guard never fired (it8: a 250-part file reached 76,778 parts in
+     * minutes). The exemption protected the ordinal collision check; that check
+     * still runs, because skipped headers keep their binary id in the result
+     * of getOrCreateBinaries().
      */
     private function noteOverflow(object $row): void
     {
-        if (self::isOverflowed((int) ($row->currentparts ?? 0), (int) ($row->totalparts ?? 0))) {
-            $this->overflowedBinaryIds[(int) $row->id] = true;
+        $id = (int) $row->id;
+        $currentParts = (int) ($row->currentparts ?? 0);
+        $totalParts = (int) ($row->totalparts ?? 0);
+        $this->partBudgets[$id] = [$currentParts, $totalParts];
+
+        if (self::isOverflowed($currentParts, $totalParts)) {
+            $this->overflowedBinaryIds[$id] = true;
         }
     }
 
@@ -506,7 +606,7 @@ final class BinaryHandler
         }
 
         return $this->selectBinariesPerCollection(
-            'id, filenumber, collections_id',
+            'id, filenumber, collections_id, currentparts, totalparts',
             'filenumber',
             '?',
             $fileNumbersByCollection
@@ -770,7 +870,11 @@ final class BinaryHandler
         sort($ids, SORT_NUMERIC);
         try {
             foreach (array_chunk($ids, self::MAX_SQL_ROWS_PER_STATEMENT) as $chunk) {
-                foreach ($this->countParts($chunk) as $id => [$parts, $bytes]) {
+                $live = array_keys($this->recountableCounters($chunk));
+                if ($live === []) {
+                    continue;
+                }
+                foreach ($this->countParts($live) as $id => [$parts, $bytes]) {
                     DB::statement(
                         'UPDATE binaries SET currentparts = MAX(currentparts, ?), partsize = MAX(partsize, ?) WHERE id = ?',
                         [$parts, $bytes, $id],
@@ -815,30 +919,62 @@ final class BinaryHandler
     }
 
     /**
+     * Current counters of the ids still worth recounting, by a plain
+     * (non-locking) read. Ids without a binaries row (purged) and binaries
+     * already past the overflow limit are left out: ingest skips every further
+     * part of an overflowed binary, so its counter has nothing left to catch
+     * up on, and it is junk that can never become a release either way.
+     *
+     * @param  list<int>  $ids
+     * @return array<int, array{0:int,1:int}> binaries id => [currentparts, partsize], ascending
+     */
+    private function recountableCounters(array $ids): array
+    {
+        if ($ids === []) {
+            return [];
+        }
+
+        $placeholders = implode(',', array_fill(0, \count($ids), '?'));
+        $counters = [];
+        foreach (DB::select(
+            "SELECT id, currentparts, partsize, totalparts FROM binaries WHERE id IN ({$placeholders})",
+            $ids,
+        ) as $row) {
+            if (self::isOverflowed((int) $row->currentparts, (int) ($row->totalparts ?? 0))) {
+                $this->recountOverflowSkips++;
+
+                continue;
+            }
+            $counters[(int) $row->id] = [(int) $row->currentparts, (int) $row->partsize];
+        }
+        ksort($counters, SORT_NUMERIC);
+
+        return $counters;
+    }
+
+    /**
      * @param  list<int>  $ids  ascending
      * @return array{0: list<int>, 1: list<int>} [ids that need nothing more, ids skipped because locked]
      */
     private function syncPartCountChunk(array $ids): array
     {
-        $counts = $this->countParts($ids);
+        // Non-locking read of the current counters FIRST, so an overflowed
+        // binary is dropped before countParts() reads its (tens of thousands
+        // of) part rows: it8 saw one such binary in every recount batch, 61-65%
+        // of the rows each recount read. Rows already at (or past) the fresh
+        // count then need no X lock at all -- most retried ids, since the
+        // chunk that held them has recounted since -- which keeps the
+        // wait-free transaction, that parts inserts can wait on, minimal.
+        // The counters only grow, and the read precedes the count, so a stale
+        // value can only cause a redundant (GREATEST) update, never skip a
+        // needed one.
+        $counters = $this->recountableCounters($ids);
+        $counts = $counters === [] ? [] : $this->countParts(array_keys($counters));
 
-        // Non-locking read of the current counters: rows already at (or past)
-        // the fresh count need no X lock at all. This is most retried ids --
-        // the chunk that held them has recounted since -- and it keeps the
-        // wait-free transaction, which parts inserts can wait on, minimal.
-        // A stale snapshot can only show LOWER values, so it never skips a
-        // needed update.
         $need = [];
-        if ($counts !== []) {
-            $placeholders = implode(',', array_fill(0, \count($counts), '?'));
-            foreach (DB::select(
-                "SELECT id, currentparts, partsize FROM binaries WHERE id IN ({$placeholders})",
-                array_keys($counts),
-            ) as $row) {
-                $id = (int) $row->id;
-                if ($counts[$id][0] > (int) $row->currentparts || $counts[$id][1] > (int) $row->partsize) {
-                    $need[$id] = $counts[$id];
-                }
+        foreach ($counts as $id => [$parts, $bytes]) {
+            if ($parts > $counters[$id][0] || $bytes > $counters[$id][1]) {
+                $need[$id] = [$parts, $bytes];
             }
         }
         ksort($need, SORT_NUMERIC);
@@ -923,7 +1059,8 @@ final class BinaryHandler
         }
 
         sort($ids, SORT_NUMERIC);
-        $counts = $this->countParts($ids);
+        $counters = $this->recountableCounters($ids);
+        $counts = $counters === [] ? [] : $this->countParts(array_keys($counters));
         $deferred->resolve(array_values(array_diff($ids, array_keys($counts))));
 
         $previous = DB::selectOne('SELECT @@SESSION.innodb_lock_wait_timeout AS t');
