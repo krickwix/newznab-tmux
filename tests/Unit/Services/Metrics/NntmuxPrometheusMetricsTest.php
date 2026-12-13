@@ -818,6 +818,9 @@ class NntmuxPrometheusMetricsTest extends TestCase
         $telemetry = new IngestJunkFilterTelemetry;
         $telemetry->record('alt.binaries.boneless', 'enforce', 9000);
         $telemetry->record('other', 'shadow', 12);
+        $telemetry->record('alt.binaries.boneless', 'shadow', 700, 'sha1_subject');
+        $telemetry->record('alt.binaries.boneless', 'shadow', 300, 'rotating_slot');
+        $telemetry->record('alt.binaries.boneless', 'shadow', 5, 'made_up_rule');
 
         $metrics = new NntmuxPrometheusMetrics(
             new DistributedWorkerTelemetry,
@@ -829,10 +832,15 @@ class NntmuxPrometheusMetricsTest extends TestCase
         $output = implode("\n", $method->invoke($metrics));
 
         self::assertStringContainsString('nntmux_ingest_junk_filter_telemetry_available 1', $output);
-        self::assertStringContainsString('nntmux_ingest_junk_filtered_total{group="alt.binaries.boneless",mode="enforce"} 9000', $output);
-        self::assertStringContainsString('nntmux_ingest_junk_filtered_total{group="alt.binaries.boneless",mode="shadow"} 0', $output);
-        self::assertStringContainsString('nntmux_ingest_junk_filtered_total{group="other",mode="shadow"} 12', $output);
-        self::assertSame(4, substr_count($output, "\nnntmux_ingest_junk_filtered_total{"));
+        // poster_slot carries the pre-rule counts unchanged.
+        self::assertStringContainsString('nntmux_ingest_junk_filtered_total{group="alt.binaries.boneless",mode="enforce",rule="poster_slot"} 9000', $output);
+        self::assertStringContainsString('nntmux_ingest_junk_filtered_total{group="alt.binaries.boneless",mode="shadow",rule="poster_slot"} 0', $output);
+        self::assertStringContainsString('nntmux_ingest_junk_filtered_total{group="other",mode="shadow",rule="poster_slot"} 12', $output);
+        self::assertStringContainsString('nntmux_ingest_junk_filtered_total{group="alt.binaries.boneless",mode="shadow",rule="sha1_subject"} 700', $output);
+        self::assertStringContainsString('nntmux_ingest_junk_filtered_total{group="alt.binaries.boneless",mode="shadow",rule="rotating_slot"} 300', $output);
+        self::assertStringNotContainsString('made_up_rule', $output);
+        // 3 rules x (allowlist + other) x 2 modes.
+        self::assertSame(12, substr_count($output, "\nnntmux_ingest_junk_filtered_total{"));
     }
 
     public function test_build_and_nzb_worker_config_are_exported_without_dynamic_labels(): void

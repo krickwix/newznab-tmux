@@ -1408,19 +1408,25 @@ class NntmuxPrometheusMetrics
             '# HELP nntmux_ingest_junk_filter_telemetry_available Whether the resettable Redis-backed ingest junk-filter counters were readable.',
             '# TYPE nntmux_ingest_junk_filter_telemetry_available gauge',
             $this->metric('nntmux_ingest_junk_filter_telemetry_available', $snapshot['available'] ? 1 : 0),
-            '# HELP nntmux_ingest_junk_filtered_total Articles the per-article junk filter flagged and kept (mode=shadow) or dropped (mode=enforce), by enforce-allowlisted group or "other", since the Redis telemetry cache was created.',
+            '# HELP nntmux_ingest_junk_filtered_total Articles the per-article junk filter flagged and kept (mode=shadow) or dropped (mode=enforce), by enforce-allowlisted group or "other" and by rule (poster_slot, sha1_subject, rotating_slot), since the Redis telemetry cache was created.',
             '# TYPE nntmux_ingest_junk_filtered_total counter',
         ];
         if (! $snapshot['available']) {
             return $lines;
         }
 
-        foreach ($snapshot['groups'] as $group => $modes) {
-            foreach ($modes as $mode => $count) {
-                $lines[] = $this->metric('nntmux_ingest_junk_filtered_total', $count, [
-                    'group' => $group,
-                    'mode' => $mode,
-                ]);
+        // rule is bounded to IngestJunkFilterTelemetry::RULES; poster_slot
+        // carries the counts the unlabelled series had, so sum by (group, mode)
+        // is unchanged while the shape rules only add their own.
+        foreach ($snapshot['rules'] as $rule => $groups) {
+            foreach ($groups as $group => $modes) {
+                foreach ($modes as $mode => $count) {
+                    $lines[] = $this->metric('nntmux_ingest_junk_filtered_total', $count, [
+                        'group' => $group,
+                        'mode' => $mode,
+                        'rule' => $rule,
+                    ]);
+                }
             }
         }
 
