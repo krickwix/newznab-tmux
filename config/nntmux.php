@@ -732,6 +732,27 @@ return [
     // Collections at or above this size never match (bytes, floor 1).
     'release_shape_gate_max_bytes' => filter_var(env('NNTMUX_RELEASE_SHAPE_GATE_MAX_BYTES'), FILTER_VALIDATE_INT, ['options' => ['default' => 1048576, 'min_range' => 1]]),
 
+    // Second, independent ReleaseShapeGate rule `poster_rar` (audit it9):
+    // archive-subject collections from the poster classes in
+    // ReleaseShapeGate::POSTER_CLASS_PATTERNS, any size or file count.
+    // off | shadow (count + one log line with a bounded sample, keep) |
+    // enforce (reject via the existing bounded-filter delete). Blank or
+    // unknown => shadow. Counted as rule="poster_rar".
+    'release_poster_gate_mode' => strtolower(trim((string) env('NNTMUX_RELEASE_POSTER_GATE_MODE', 'shadow'))),
+    // Comma list of groups the poster rule applies to. Blank or unset =>
+    // alt.binaries.boneless. Also its only `group` labels (else "other").
+    'release_poster_gate_groups' => array_values(array_unique(array_filter(array_map(
+        static fn (string $group): string => strtolower(trim($group)),
+        explode(',', trim((string) env('NNTMUX_RELEASE_POSTER_GATE_GROUPS')) ?: 'alt.binaries.boneless'),
+    )))),
+    // Comma list of active poster classes (A, B, C; case-insensitive).
+    // Blank or unset => all three. Unknown tokens are ignored, so a value
+    // with no known class (e.g. "none") disables every class.
+    'release_poster_gate_classes' => array_values(array_unique(array_filter(array_map(
+        static fn (string $class): string => strtoupper(trim($class)),
+        explode(',', trim((string) env('NNTMUX_RELEASE_POSTER_GATE_CLASSES')) ?: 'A,B,C'),
+    )))),
+
     // Post-commit binaries part recount (BinaryHandler::syncPartCounts). Rows
     // another transaction holds are deferred (DeferredPartRecounts), retried
     // wait-free on later recounts, and only force-updated with a blocking
