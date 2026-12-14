@@ -797,6 +797,11 @@ return [
     // the hash lookup did not resolve (BinaryHandler, it13). false restores
     // the lookup of every row.
     'binaries_filenumber_lookup_unresolved_only' => filter_var(env('NNTMUX_BINARIES_FILENUMBER_LOOKUP_UNRESOLVED_ONLY', true), FILTER_VALIDATE_BOOL),
+    // MariaDB/MySQL: the bulk binaries INSERT ... ON DUPLICATE KEY UPDATE
+    // returns each row's id (INSERT ... RETURNING, MariaDB 10.5+), so the
+    // post-insert file-number SELECT is skipped (BinaryHandler, it14). false
+    // restores the post-insert SELECT.
+    'binaries_insert_returning' => filter_var(env('NNTMUX_BINARIES_INSERT_RETURNING', true), FILTER_VALIDATE_BOOL),
     // Ids per wait-free recount transaction: bounds how long parts inserts of
     // other chunks can wait on the rows it holds.
     'ingest_recount_batch_size' => filter_var(env('NNTMUX_BINARIES_RECOUNT_BATCH_SIZE'), FILTER_VALIDATE_INT, ['options' => ['default' => 200, 'min_range' => 1, 'max_range' => 500]]),
