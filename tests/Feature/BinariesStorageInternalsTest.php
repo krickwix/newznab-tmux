@@ -17,6 +17,7 @@ use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Mockery;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\TestCase;
 
 class BinariesStorageInternalsTest extends TestCase
@@ -768,26 +769,34 @@ class BinariesStorageInternalsTest extends TestCase
         $this->assertSame([], $resolved);
     }
 
-    public function test_binary_bulk_insert_retries_transient_mariadb_record_changed_errors(): void
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function test_binary_bulk_insert_retries_transient_mariadb_record_changed_errors(bool $returning): void
     {
+        config(['nntmux.binaries_insert_returning' => $returning]);
         $handler = new BinaryHandler;
         $method = new \ReflectionMethod($handler, 'bulkInsertBinariesMysql');
+        $call = $returning ? 'select' : 'statement';
+        $args = $returning
+            ? [Mockery::type('string'), Mockery::type('array'), false]
+            : [Mockery::type('string'), Mockery::type('array')];
+        $row = (object) ['id' => 7, 'filenumber' => 1, 'collections_id' => 1, 'currentparts' => 0, 'totalparts' => 2];
 
-        DB::shouldReceive('statement')
+        DB::shouldReceive($call)
             ->once()
-            ->with(Mockery::type('string'), Mockery::type('array'))
+            ->with(...$args)
             ->andThrow(new QueryException(
                 'mariadb',
                 'INSERT INTO binaries',
                 [],
                 new \RuntimeException('SQLSTATE[HY000]: General error: 1020 Record has changed since last read in table \'binaries\'; try restarting transaction')
             ));
-        DB::shouldReceive('statement')
+        DB::shouldReceive($call)
             ->once()
-            ->with(Mockery::type('string'), Mockery::type('array'))
-            ->andReturn(true);
+            ->with(...$args)
+            ->andReturn($returning ? [$row] : true);
 
-        $method->invoke($handler, [[
+        $returned = $method->invoke($handler, [[
             'hash' => md5('retry-binary'),
             'name' => 'Retry.Binary',
             'collections_id' => 1,
@@ -796,21 +805,25 @@ class BinariesStorageInternalsTest extends TestCase
             'partsize' => 100,
         ]]);
 
-        $this->addToAssertionCount(1);
+        $this->assertSame($returning ? [$row] : [], $returned);
     }
 
-    public function test_binary_bulk_insert_initializes_aggregates_at_zero(): void
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function test_binary_bulk_insert_initializes_aggregates_at_zero(bool $returning): void
     {
+        config(['nntmux.binaries_insert_returning' => $returning]);
         $handler = new BinaryHandler;
         $method = new \ReflectionMethod($handler, 'bulkInsertBinariesMysql');
+        $sql = Mockery::on(static fn (string $sql): bool => str_contains($sql, '(UNHEX(?), ?, ?, ?, 0, ?, 0)')
+            && str_contains($sql, 'ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)')
+            && str_contains($sql, ' RETURNING id, filenumber, collections_id, currentparts, totalparts') === $returning);
 
-        DB::shouldReceive('statement')
-            ->once()
-            ->with(
-                Mockery::on(static fn (string $sql): bool => str_contains($sql, '(UNHEX(?), ?, ?, ?, 0, ?, 0)')),
-                Mockery::type('array'),
-            )
-            ->andReturn(true);
+        if ($returning) {
+            DB::shouldReceive('select')->once()->with($sql, Mockery::type('array'), false)->andReturn([]);
+        } else {
+            DB::shouldReceive('statement')->once()->with($sql, Mockery::type('array'))->andReturn(true);
+        }
 
         $method->invoke($handler, [[
             'hash' => md5('zero-binary'),

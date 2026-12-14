@@ -446,11 +446,21 @@ final class BinaryHandler
         if (DB::getDriverName() === 'sqlite') {
             $this->bulkInsertBinariesSqlite($insertRows);
         } else {
-            $this->bulkInsertBinariesMysql($insertRows);
+            // With RETURNING, the INSERT itself reports the id of every row
+            // it was given: the inserted one, or (ON DUPLICATE KEY) the row
+            // already at that (collections_id, filenumber), read under its
+            // lock, so also one another worker committed meanwhile. Same
+            // columns and keys as the file-number SELECT below, which then
+            // only runs for rows the INSERT did not report.
+            foreach ($this->bulkInsertBinariesMysql($insertRows) as $row) {
+                $this->noteOverflow($row);
+                $idsByKey[$this->binaryFileLookupKey((int) $row->collections_id, (int) $row->filenumber)] = (int) $row->id;
+            }
         }
 
         // Only re-query for rows we couldn't satisfy from the prefetch
-        // (i.e. those that didn't exist before the bulk INSERT).
+        // (i.e. those that didn't exist before the bulk INSERT) or from the
+        // INSERT's RETURNING rows.
         $missingRows = [];
         foreach ($insertRows as $row) {
             $hashKey = $this->binaryHashLookupKey((string) $row['hash'], (int) $row['collections_id']);
@@ -591,9 +601,20 @@ final class BinaryHandler
         }
     }
 
-    /** @param  list<array<string, mixed>>  $rows */
-    private function bulkInsertBinariesMysql(array $rows): void
+    /**
+     * NNTMUX_BINARIES_INSERT_RETURNING=false drops the RETURNING clause:
+     * nothing is returned and bulkInsertAndResolve() resolves every inserted
+     * row with the post-insert file-number SELECT, as before it14. With it,
+     * that SELECT (about half the file-number lookups, 0.017 s/s of MariaDB
+     * statement time at v332) is skipped.
+     *
+     * @param  list<array<string, mixed>>  $rows
+     * @return list<object> id, filenumber, collections_id, currentparts, totalparts per row given
+     */
+    private function bulkInsertBinariesMysql(array $rows): array
     {
+        $returning = (bool) config('nntmux.binaries_insert_returning', true);
+        $results = [];
         foreach (array_chunk($rows, self::MAX_SQL_ROWS_PER_STATEMENT) as $chunk) {
             $placeholders = [];
             $bindings = [];
@@ -609,13 +630,28 @@ final class BinaryHandler
                 );
             }
 
-            $this->runBinaryWriteWithRetry(fn (): bool => DB::statement(
-                'INSERT INTO binaries (binaryhash, name, collections_id, totalparts, currentparts, filenumber, partsize) VALUES '
+            $sql = 'INSERT INTO binaries (binaryhash, name, collections_id, totalparts, currentparts, filenumber, partsize) VALUES '
                 .implode(',', $placeholders)
-                .' ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)',
-                $bindings
+                .' ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)';
+
+            if (! $returning) {
+                $this->runBinaryWriteWithRetry(fn (): bool => DB::statement($sql, $bindings));
+
+                continue;
+            }
+
+            // Write connection: a read replica must never see this INSERT.
+            $returned = $this->runBinaryWriteWithRetry(fn (): array => DB::select(
+                $sql.' RETURNING id, filenumber, collections_id, currentparts, totalparts',
+                $bindings,
+                false
             ));
+            foreach ($returned as $row) {
+                $results[] = $row;
+            }
         }
+
+        return $results;
     }
 
     /**
