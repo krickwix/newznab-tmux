@@ -103,6 +103,64 @@ final class PipelineSnapshotV2QueryTest extends TestCase
     }
 
     /**
+     * it13: capture() takes the ordinary oldest collection age from
+     * sc.oldest_collection_age when no body-recovery criteria are set. The
+     * fixture's oldest schedulable rows sit in a dormant group (20 h) and a
+     * missing group (30 h); both must stay out, as in the standalone query.
+     */
+    public function test_sc_oldest_collection_age_equals_the_standalone_query(): void
+    {
+        $this->seedFixture();
+
+        $standalone = (int) DB::scalar($this->forSqlite(PipelineSnapshotRepository::OLDEST_ORDINARY_COLLECTION_AGE_SQL));
+        self::assertEqualsWithDelta(3 * 3600, $standalone, 5.0);
+        foreach ([false, true] as $v2) {
+            foreach (['walk', 'legacy'] as $mode) {
+                $row = $this->pipelineRow($v2, $mode);
+                self::assertEqualsWithDelta($standalone, $row['oldest_collection_age'], 2.0, ($v2 ? 'v2 ' : 'v1 ').$mode);
+            }
+        }
+    }
+
+    public function test_sc_oldest_collection_age_tracks_the_standalone_query_as_rows_move(): void
+    {
+        $this->seedFixture();
+        $at = static fn (int $hours): string => now()->subHours($hours)->format('Y-m-d H:i:s');
+
+        $cases = [
+            // an older schedulable row in a backfill-only group now leads
+            'backfill group' => fn () => DB::table('collections')->where('id', 6)->update(['dateadded' => $at(7)]),
+            // filecheck 3 and 5 rows never count, however old
+            'not schedulable' => fn () => DB::table('collections')->whereIn('id', [3, 4])->update(['dateadded' => $at(50)]),
+            // the leading row leaves the schedulable set
+            'leader done' => fn () => DB::table('collections')->where('id', 6)->update(['filecheck' => 3]),
+            // nothing schedulable left in active or backfill groups: both 0
+            'empty' => fn () => DB::table('collections')->whereIn('groups_id', [1, 2, 6])->delete(),
+        ];
+        foreach ($cases as $label => $mutate) {
+            $mutate();
+            $standalone = (int) DB::scalar($this->forSqlite(PipelineSnapshotRepository::OLDEST_ORDINARY_COLLECTION_AGE_SQL));
+            foreach ([false, true] as $v2) {
+                self::assertEqualsWithDelta(
+                    $standalone,
+                    $this->pipelineRow($v2, 'walk')['oldest_collection_age'],
+                    2.0,
+                    $label.($v2 ? ' v2' : ' v1'),
+                );
+            }
+        }
+        self::assertSame(0, $standalone);
+    }
+
+    public function test_the_oldest_collection_age_reuse_switch_defaults_on(): void
+    {
+        self::assertTrue(PipelineSnapshotRepository::reuseOldestCollectionAge());
+
+        config(['nntmux.orchestrator.reuse_oldest_collection_age' => false]);
+        self::assertFalse(PipelineSnapshotRepository::reuseOldestCollectionAge());
+    }
+
+    /**
      * @param  array<string, int>  $v1
      * @param  array<string, int>  $v2
      */

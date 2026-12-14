@@ -576,7 +576,9 @@ class PipelineSnapshotRepository
             && (int) ($targetHistory['attempts'] ?? 0) >= (int) config('nntmux.orchestrator.backfill_scale_min_attempts', 2);
         $ages = [
             'binaries' => (int) ($pipeline->oldest_binary_age ?? 0),
-            'collections' => $this->oldestOrdinaryCollectionAge($recoveryCriteria),
+            'collections' => $recoveryCriteria === null && self::reuseOldestCollectionAge()
+                ? (int) ($pipeline->oldest_collection_age ?? 0)
+                : $this->oldestOrdinaryCollectionAge($recoveryCriteria),
             'releases' => (int) ($pipeline->oldest_release_age ?? 0),
             'nzbs' => (int) ($pipeline->oldest_nzb_age ?? 0),
         ];
@@ -960,14 +962,34 @@ class PipelineSnapshotRepository
         ];
     }
 
-    private function oldestOrdinaryCollectionAge(?BodyRecoverySourceCriteria $criteria): int
+    /**
+     * NNTMUX_ORCHESTRATOR_REUSE_OLDEST_COLLECTION_AGE (default true; it13).
+     *
+     * With no body-recovery criteria, the ordinary oldest collection age is
+     * exactly the pipeline statement's sc.oldest_collection_age: the same
+     * MIN(dateadded) over filecheck IN (0, 1, 2, 15, 16) in active or
+     * backfill groups (v1 by INNER JOIN plus WHERE, v2 by the COALESCE
+     * test, which drops missing groups the same way). The standalone
+     * statement re-read the same ~370k collections every cycle: 19% of the
+     * orchestrator's statement time, ~0.014 s/s, on 2026-12-14. false
+     * restores the standalone statement. With criteria set it always runs,
+     * because it then excludes the recovery-source collections.
+     */
+    public static function reuseOldestCollectionAge(): bool
     {
-        if ($criteria === null) {
-            return (int) DB::scalar('SELECT COALESCE(TIMESTAMPDIFF(SECOND, MIN(c.dateadded), NOW()), 0)
+        return (bool) config('nntmux.orchestrator.reuse_oldest_collection_age', true);
+    }
+
+    public const string OLDEST_ORDINARY_COLLECTION_AGE_SQL = 'SELECT COALESCE(TIMESTAMPDIFF(SECOND, MIN(c.dateadded), NOW()), 0)
                 FROM collections c
                 INNER JOIN usenet_groups g ON g.id = c.groups_id
                 WHERE c.filecheck IN (0, 1, 2, 15, 16)
-                AND (g.active = 1 OR g.backfill = 1)');
+                AND (g.active = 1 OR g.backfill = 1)';
+
+    private function oldestOrdinaryCollectionAge(?BodyRecoverySourceCriteria $criteria): int
+    {
+        if ($criteria === null) {
+            return (int) DB::scalar(self::OLDEST_ORDINARY_COLLECTION_AGE_SQL);
         }
         $predicate = $criteria->identityPredicate();
 

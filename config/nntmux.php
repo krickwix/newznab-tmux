@@ -533,6 +533,10 @@ return [
         // distinct group ids in collections, and collections_backlog folded
         // into the sc pass. Same numbers; false restores the previous form.
         'snapshot_v2' => filter_var(env('NNTMUX_ORCHESTRATOR_SNAPSHOT_V2', true), FILTER_VALIDATE_BOOL),
+        // it13: with no body-recovery criteria, take the ordinary oldest
+        // collection age from the pipeline statement's sc pass instead of a
+        // second scan of the same rows. false restores the standalone query.
+        'reuse_oldest_collection_age' => filter_var(env('NNTMUX_ORCHESTRATOR_REUSE_OLDEST_COLLECTION_AGE', true), FILTER_VALIDATE_BOOL),
         // Form of the snapshot's oldest_binary_age term: 'walk' (ordered range
         // walk, ~3 ms) or 'legacy' (v317 single-pass MIN join, ~2 s). Blank or
         // anything else means walk. legacy is the no-image rollback.
