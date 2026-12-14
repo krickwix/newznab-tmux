@@ -784,6 +784,10 @@ return [
     // statement once deferred this long, under a short lock wait timeout.
     'ingest_recount_defer_max_seconds' => filter_var(env('NNTMUX_BINARIES_RECOUNT_DEFER_MAX_SECONDS'), FILTER_VALIDATE_INT, ['options' => ['default' => 300, 'min_range' => 0]]),
     'ingest_recount_force_lock_wait_seconds' => filter_var(env('NNTMUX_BINARIES_RECOUNT_FORCE_LOCK_WAIT_SECONDS'), FILTER_VALIDATE_INT, ['options' => ['default' => 3, 'min_range' => 1, 'max_range' => 50]]),
+    // Pre-insert binary lookup by (collections_id, filenumber) only for rows
+    // the hash lookup did not resolve (BinaryHandler, it13). false restores
+    // the lookup of every row.
+    'binaries_filenumber_lookup_unresolved_only' => filter_var(env('NNTMUX_BINARIES_FILENUMBER_LOOKUP_UNRESOLVED_ONLY', true), FILTER_VALIDATE_BOOL),
     // Ids per wait-free recount transaction: bounds how long parts inserts of
     // other chunks can wait on the rows it holds.
     'ingest_recount_batch_size' => filter_var(env('NNTMUX_BINARIES_RECOUNT_BATCH_SIZE'), FILTER_VALIDATE_INT, ['options' => ['default' => 200, 'min_range' => 1, 'max_range' => 500]]),

@@ -157,6 +157,86 @@ class BinaryLookupBatchingTest extends TestCase
         $this->assertSame(2, DB::table('binaries')->count());
     }
 
+    public function test_chunk_resolved_entirely_by_hash_skips_the_file_number_lookup(): void
+    {
+        $records = $this->records(5);
+        (new BinaryHandler)->getOrCreateBinaries($records, 1);
+        $before = DB::table('binaries')->orderBy('collections_id')->pluck('id', 'collections_id')->all();
+
+        $counts = $this->lookupCounts($records, $resolved);
+
+        $this->assertSame(['hash' => 1, 'file' => 0], $counts);
+        foreach ($records as $index => $record) {
+            $this->assertSame((int) $before[$record['collection_id']], $resolved[$index]);
+        }
+        $this->assertSame(5, DB::table('binaries')->count());
+    }
+
+    public function test_file_number_lookup_runs_only_for_rows_the_hash_did_not_resolve(): void
+    {
+        // Collection 3: file 1 exists by hash. Collection 4: file 2 exists
+        // under another poster's hash (the repost case) and is overflowed.
+        DB::table('binaries')->insert([
+            ['id' => 70, 'binaryhash' => BinaryHandler::binaryHash('Old.By.Hash', 'poster@example.com', 1),
+                'name' => 'Old.By.Hash', 'collections_id' => 3, 'totalparts' => 2, 'currentparts' => 1, 'filenumber' => 1, 'partsize' => 100],
+            ['id' => 80, 'binaryhash' => 'other-poster', 'name' => 'Reposted',
+                'collections_id' => 4, 'totalparts' => 2, 'currentparts' => 5000, 'filenumber' => 2, 'partsize' => 100],
+        ]);
+
+        $fileLookupValues = [];
+        DB::listen(static function ($event) use (&$fileLookupValues): void {
+            if (str_starts_with($event->sql, 'SELECT') && str_contains($event->sql, 'filenumber IN')) {
+                $fileLookupValues[] = $event->bindings;
+            }
+        });
+
+        $handler = new BinaryHandler;
+        $resolved = $handler->getOrCreateBinaries([
+            0 => $this->record(3, 1, 'Old.By.Hash', 2, 31),
+            1 => $this->record(4, 2, 'Reposted', 1, 41),
+            2 => $this->record(5, 1, 'New.In.Five', 1, 51),
+        ], 1);
+
+        $this->assertSame(70, $resolved[0]);
+        // The overflow guard still sees the binary matched only by file number.
+        $this->assertSame(80, $resolved[1]);
+        $this->assertSame([1 => true], $handler->getOverflowSkippedIndexes());
+        $this->assertSame([80], $handler->getOverflowedBinaryIds());
+        $this->assertSame([$resolved[2]], $handler->getInsertedIds());
+
+        // Pre-insert lookup: collections 4 and 5 only; post-insert: 5 only.
+        $this->assertSame([[2, 4, 1, 5], [1, 5]], $fileLookupValues);
+    }
+
+    public function test_hash_match_wins_over_a_different_binary_at_the_same_file_number(): void
+    {
+        DB::table('binaries')->insert([
+            ['id' => 70, 'binaryhash' => BinaryHandler::binaryHash('Moved.File', 'poster@example.com', 1),
+                'name' => 'Moved.File', 'collections_id' => 3, 'totalparts' => 2, 'currentparts' => 1, 'filenumber' => 9, 'partsize' => 100],
+            ['id' => 80, 'binaryhash' => 'other-file', 'name' => 'Other.File',
+                'collections_id' => 3, 'totalparts' => 2, 'currentparts' => 5000, 'filenumber' => 1, 'partsize' => 100],
+        ]);
+
+        foreach ([true, false] as $unresolvedOnly) {
+            config(['nntmux.binaries_filenumber_lookup_unresolved_only' => $unresolvedOnly]);
+            $handler = new BinaryHandler;
+            $resolved = $handler->getOrCreateBinaries([0 => $this->record(3, 1, 'Moved.File', 1, 31)], 1);
+
+            $this->assertSame([0 => 70], $resolved);
+            $this->assertSame([], $handler->getOverflowSkippedIndexes());
+            $this->assertSame([], $handler->getInsertedIds());
+        }
+    }
+
+    public function test_rollback_switch_restores_the_file_number_lookup_of_every_row(): void
+    {
+        $records = $this->records(5);
+        (new BinaryHandler)->getOrCreateBinaries($records, 1);
+        config(['nntmux.binaries_filenumber_lookup_unresolved_only' => false]);
+
+        $this->assertSame(['hash' => 1, 'file' => 1], $this->lookupCounts($records));
+    }
+
     /**
      * @param  array<int, array{header: array<string, mixed>, collection_id: int, file_number: int}>  $records
      * @param  array<int, int>|null  $resolved

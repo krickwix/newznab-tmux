@@ -413,7 +413,9 @@ final class BinaryHandler
         // id?", instead of two identical SELECTs (existingBinaryKeys +
         // resolveBinaryIds) that the previous implementation issued.
         $idsByKey = $this->selectBinaryIdsByHash($lookupRows);
-        $idsByFileKeyBeforeInsert = $this->selectBinaryIdsByFileNumber($lookupRows);
+        $idsByFileKeyBeforeInsert = $this->selectBinaryIdsByFileNumber(
+            $this->rowsNeedingFileNumberLookup($lookupRows, $idsByKey)
+        );
         $existingKeys = [];
         foreach ($idsByKey as $key => $_id) {
             $existingKeys[$key] = true;
@@ -471,6 +473,39 @@ final class BinaryHandler
         }
 
         return ['ids' => $idsByKey, 'existing' => $existingKeys];
+    }
+
+    /**
+     * Rows the pre-insert file-number lookup still has to resolve.
+     *
+     * A row whose hash matched resolves to that binary whatever its
+     * (collections_id, filenumber) holds: getOrCreateBinaries() prefers the
+     * hash key, and the row is not inserted. Looking its file number up as
+     * well only produced a key nobody reads (and an overflow note for a
+     * binary no header of the chunk resolves to). Most ingest chunks resolve
+     * nearly every row by hash, so this drops most of the lookup's values
+     * (it13: about 68 of 80 per call, 0.02 s/s of MariaDB statement time).
+     * Unresolved rows -- new files, and the repost case where the poster
+     * changed so only the file number matches -- are still looked up, so
+     * resolution, the overflow guard and getInsertedIds() are unchanged.
+     *
+     * NNTMUX_BINARIES_FILENUMBER_LOOKUP_UNRESOLVED_ONLY=false restores the
+     * lookup of every row.
+     *
+     * @param  list<array<string, mixed>>  $rows
+     * @param  array<string, int>  $idsByHashKey
+     * @return list<array<string, mixed>>
+     */
+    private function rowsNeedingFileNumberLookup(array $rows, array $idsByHashKey): array
+    {
+        if ($idsByHashKey === [] || ! (bool) config('nntmux.binaries_filenumber_lookup_unresolved_only', true)) {
+            return $rows;
+        }
+
+        return array_values(array_filter(
+            $rows,
+            fn (array $row): bool => ! isset($idsByHashKey[$this->binaryHashLookupKey((string) $row['hash'], (int) $row['collections_id'])])
+        ));
     }
 
     /** @param array<int|string, array<string, mixed>> $rows */
