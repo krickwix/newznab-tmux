@@ -157,6 +157,16 @@ return [
         FILTER_VALIDATE_INT,
         ['options' => ['default' => 60]]
     ))),
+    // Seconds the release lane caches its active/backfill group id list. The
+    // readiness query then reads those groups by id instead of scanning all
+    // of usenet_groups every pass. A newly enabled group joins the lane up to
+    // this much later. 0 runs the original full-scan query. Blank env keeps
+    // the default.
+    'releases_candidate_groups_cache_seconds' => min(3600, max(0, (int) filter_var(
+        env('NNTMUX_RELEASES_CANDIDATE_GROUPS_CACHE_SECONDS'),
+        FILTER_VALIDATE_INT,
+        ['options' => ['default' => 120]]
+    ))),
     // Smallest remaining range the backfill lane will work. It is also the
     // floor the orchestrator's candidate query and permit gate must respect:
     // granting a permit the lane would skip leaves orchestrator_bf_permit set

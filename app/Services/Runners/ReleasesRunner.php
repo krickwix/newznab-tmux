@@ -8,6 +8,7 @@ use App\Models\Settings;
 use App\Models\UsenetGroup;
 use App\Services\Metrics\DistributedWorkerTelemetry;
 use App\Services\ReleaseProcessingService;
+use App\Services\Releases\ReleaseCandidateGroups;
 use App\Services\Releases\ReleasePump;
 use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Support\Facades\Cache;
@@ -56,7 +57,7 @@ class ReleasesRunner extends BaseRunner
 
     public function releases(): void
     {
-        $rows = DB::select(self::GROUP_READINESS_SQL);
+        $rows = $this->groupReadinessRows();
         $maxProcesses = (int) Settings::settingValue('releasethreads');
         $groups = array_map(static fn (object $group): array => [
             'id' => (int) $group->id,
@@ -128,6 +129,12 @@ class ReleasesRunner extends BaseRunner
                 cli()->error('Batch '.($batchIndex + 1).' failed: '.$e->getMessage());
             }
         }
+    }
+
+    /** @return list<object> */
+    protected function groupReadinessRows(): array
+    {
+        return (new ReleaseCandidateGroups)->readinessRows();
     }
 
     public static function releasesRunnerMode(): string
