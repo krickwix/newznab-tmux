@@ -104,6 +104,11 @@ return [
     // Collections scanned per stage per cooperative release slice; the stage
     // cursor advances by rows scanned so non-qualifying rows are not re-read.
     'release_stage_scan_window' => min(20_000, max(100, (int) env('NNTMUX_RELEASE_STAGE_SCAN_WINDOW', 2000))),
+    // Stage 0, 1 and 6 page joins of one group bound the page by its id range
+    // instead of a 10k-id IN list (MariaDB turns that into a temp table). The
+    // join repeats the page's own filters, so the range selects the same rows.
+    // false restores the IN list.
+    'release_stage_page_range' => filter_var(env('NNTMUX_RELEASE_STAGE_PAGE_RANGE', true), FILTER_VALIDATE_BOOL, ['flags' => FILTER_NULL_ON_FAILURE]) ?? true,
     // Collections whose only binary holds one part of a file of at least
     // min_parts parts are deleted this many hours after they were first seen.
     // 0 disables.

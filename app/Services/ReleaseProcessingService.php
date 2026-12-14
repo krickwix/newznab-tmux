@@ -28,6 +28,7 @@ use App\Support\Data\ReleaseDeleteStats;
 use App\Support\ReleaseSearchIndexSync;
 use App\Support\TransientDatabaseError;
 use DateTimeInterface;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -1205,6 +1206,32 @@ final class ReleaseProcessingService
     }
 
     /**
+     * Bound a page join to its scan page.
+     *
+     * The page is the first `window` ids above the cursor that match the
+     * stage's filters, and each caller's join repeats those filters plus the
+     * group. Every row matching them inside [min, max] of the page is
+     * therefore in the page, so the id range selects the same rows as the IN
+     * list. A 10k IN list costs a ~9 ms prepare and a temp table; the range
+     * reads the group's index directly. Rows that start to match between the
+     * page select and the join are judged by the same predicate one pass
+     * early. Without a group the range could span other groups' rows on
+     * PRIMARY, so it keeps the list.
+     *
+     * @param  Builder<Collection>|\Illuminate\Database\Query\Builder  $query
+     * @param  list<int>  $page
+     * @return Builder<Collection>|\Illuminate\Database\Query\Builder
+     */
+    private function whereScanPage(mixed $query, array $page, bool $grouped): mixed
+    {
+        if ($grouped && (bool) config('nntmux.release_stage_page_range', true)) {
+            return $query->whereBetween('collections.id', [min($page), max($page)]);
+        }
+
+        return $query->whereIn('collections.id', $page);
+    }
+
+    /**
      * Persist the scan cursor once the page's work has succeeded, so a failed
      * slice re-reads its page instead of skipping it.
      *
@@ -1345,7 +1372,7 @@ final class ReleaseProcessingService
                     ->select(['collections.id'])
                     ->join('binaries', 'binaries.collections_id', '=', 'collections.id')
                     ->where('collections.id', '>', $lastCollectionId)
-                    ->when($page !== null, static fn ($q) => $q->whereIn('collections.id', $page))
+                    ->when($page !== null, fn ($q) => $this->whereScanPage($q, $page, $groupID !== null && $groupID !== 0))
                     ->where('collections.totalfiles', '=', 0)
                     ->where('collections.filecheck', '=', CollectionFileCheckStatus::Default->value)
                     ->where('binaries.filenumber', '>', 0)
@@ -1412,7 +1439,7 @@ final class ReleaseProcessingService
                     ->select(['collections.id'])
                     ->join('binaries', 'binaries.collections_id', '=', 'collections.id')
                     ->where('collections.id', '>', $lastCollectionId)
-                    ->when($page !== null, static fn ($q) => $q->whereIn('collections.id', $page))
+                    ->when($page !== null, fn ($q) => $this->whereScanPage($q, $page, $groupID !== 0))
                     ->where('collections.totalfiles', '>', 0)
                     ->where('collections.filecheck', '=', CollectionFileCheckStatus::Default->value)
                     ->when($groupID !== 0, static fn ($q) => $q->where('collections.groups_id', $groupID))
@@ -1813,7 +1840,7 @@ final class ReleaseProcessingService
                 ->select('collections.id')
                 ->join('binaries as existing', 'existing.collections_id', '=', 'collections.id')
                 ->where('collections.id', '>', $lastCollectionId)
-                ->when($page !== null, static fn ($q) => $q->whereIn('collections.id', $page))
+                ->when($page !== null, fn ($q) => $this->whereScanPage($q, $page, $normalizedGroupId !== null && $normalizedGroupId !== 0))
                 ->where('collections.dateadded', '<', now()->subHours($this->settings->collectionDelayTime))
                 ->whereIn('collections.filecheck', [
                     CollectionFileCheckStatus::Default->value,
