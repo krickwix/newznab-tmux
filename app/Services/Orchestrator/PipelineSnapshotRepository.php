@@ -476,7 +476,7 @@ class PipelineSnapshotRepository
         // second scan of the same rows (~120 ms). Same numbers; pinned by
         // PipelineSnapshotV2QueryTest.
         $pipeline = DB::selectOne(self::pipelineSql($pausedClause, $this->currentGroupMaxLag()), $pausedGroups);
-        $statusRows = DB::select("SHOW GLOBAL STATUS WHERE Variable_name IN ('Innodb_deadlocks', 'Innodb_row_lock_current_waits', 'Innodb_row_lock_waits')");
+        $statusRows = DB::select("SHOW GLOBAL STATUS WHERE Variable_name IN ('Innodb_deadlocks', 'Innodb_row_lock_current_waits', 'Innodb_row_lock_time', 'Innodb_row_lock_waits')");
         $status = [];
         foreach ($statusRows as $row) {
             $status[(string) $row->Variable_name] = (int) $row->Value;
@@ -608,7 +608,8 @@ class PipelineSnapshotRepository
         $deadlocks = isset($status['Innodb_deadlocks']) ? (int) $status['Innodb_deadlocks'] : null;
         $waits = isset($status['Innodb_row_lock_current_waits']) ? (int) $status['Innodb_row_lock_current_waits'] : null;
         $rowLockWaits = isset($status['Innodb_row_lock_waits']) ? (int) $status['Innodb_row_lock_waits'] : null;
-        $database = $this->databaseContentionTelemetry($deadlocks, $waits, $rowLockWaits, $previous, $now);
+        $rowLockTimeMs = isset($status['Innodb_row_lock_time']) ? (int) $status['Innodb_row_lock_time'] : null;
+        $database = $this->databaseContentionTelemetry($deadlocks, $waits, $rowLockWaits, $previous, $now, $rowLockTimeMs);
         $databaseAdmissionSafe = $database['database_admission_safe']
             && $this->databaseProfileStable($controlState, $now);
 
@@ -690,6 +691,10 @@ class PipelineSnapshotRepository
             backlogPressureGrowthPerMinute: $pressure['planner_growth'],
             backlogGrowthSamples: $pressure['growth_samples'],
             backfillWindow: $backfillWindow,
+            databaseRowLockTimeMs: $rowLockTimeMs ?? 0,
+            databaseRowLockWindowStartTimeMs: $database['database_row_lock_window_start_time_ms'],
+            databaseRowLockInstantWaitLoad: $database['database_row_lock_instant_wait_load'],
+            databaseRowLockWindowWaitLoad: $database['database_row_lock_window_wait_load'],
         );
     }
 
@@ -729,7 +734,10 @@ class PipelineSnapshotRepository
      *     database_row_lock_hard_breach_at: int,
      *     database_current_wait_started_at: int,
      *     database_admission_safe: bool,
-     *     database_soft_breach_streak: int
+     *     database_soft_breach_streak: int,
+     *     database_row_lock_window_start_time_ms: int,
+     *     database_row_lock_instant_wait_load: float,
+     *     database_row_lock_window_wait_load: float
      * }
      */
     private function databaseContentionTelemetry(
@@ -738,6 +746,7 @@ class PipelineSnapshotRepository
         ?int $rowLockWaits,
         ?array $previous,
         int $now,
+        ?int $rowLockTimeMs = null,
     ): array {
         $windowSeconds = $this->boundedIntConfig('database_row_lock_window_seconds', 120, 60, 600);
         $blockRate = $this->boundedFloatConfig('database_row_lock_admission_block_rate', 4.0, 0.1, 1_000.0);
@@ -752,6 +761,15 @@ class PipelineSnapshotRepository
         $currentWaitHardSeconds = $this->boundedIntConfig('database_current_wait_hard_seconds', 30, 5, 300);
         $profileStableSeconds = $this->boundedIntConfig('database_profile_stable_seconds', 120, 60, $windowSeconds);
         $snapshotMaxAgeSeconds = $this->boundedIntConfig('snapshot_max_age_seconds', 180, 60, 600);
+        $timeSignal = config('nntmux.orchestrator.database_row_lock_signal', 'count') === 'time';
+        $instantHardLoad = $this->boundedFloatConfig('database_row_lock_time_instant_hard_load', 1.0, 0.05, 64.0);
+        $windowHardLoad = $this->boundedFloatConfig('database_row_lock_time_window_hard_load', 0.5, 0.05, 64.0);
+        $burstWaitSeconds = $this->boundedFloatConfig('database_row_lock_time_burst_seconds', 30.0, 1.0, 3_600.0);
+        $noTimeLoad = [
+            'database_row_lock_window_start_time_ms' => max(0, $rowLockTimeMs ?? 0),
+            'database_row_lock_instant_wait_load' => 0.0,
+            'database_row_lock_window_wait_load' => 0.0,
+        ];
 
         if ($deadlocks === null || $currentWaits === null || $rowLockWaits === null) {
             return [
@@ -766,6 +784,7 @@ class PipelineSnapshotRepository
                 'database_current_wait_started_at' => $currentWaits !== null && $currentWaits > 0 ? $now : 0,
                 'database_admission_safe' => false,
                 'database_soft_breach_streak' => 0,
+                ...$noTimeLoad,
             ];
         }
 
@@ -789,6 +808,7 @@ class PipelineSnapshotRepository
                 'database_current_wait_started_at' => $currentWaits > 0 ? $now : 0,
                 'database_admission_safe' => false,
                 'database_soft_breach_streak' => 0,
+                ...$noTimeLoad,
             ];
         }
 
@@ -807,6 +827,26 @@ class PipelineSnapshotRepository
         $windowRate = (float) ($windowDelta * 60 / $windowElapsed);
         $windowComplete = $windowElapsed >= $windowSeconds;
 
+        // Wait-time load shares the count's window. It needs a time baseline
+        // from the previous snapshot; the first snapshot after an upgrade, or
+        // after the counter went backwards (server restart), reads 0 and
+        // starts the time window here.
+        $previousTimeMs = array_key_exists('database_row_lock_time_ms', $previous) ? (int) $previous['database_row_lock_time_ms'] : null;
+        $timeBaseline = $rowLockTimeMs !== null && $previousTimeMs !== null && $rowLockTimeMs >= $previousTimeMs;
+        $instantWaitLoad = 0.0;
+        $windowWaitLoad = 0.0;
+        $windowStartTimeMs = max(0, $rowLockTimeMs ?? 0);
+        $timeWindowComplete = false;
+        if ($timeBaseline) {
+            $instantWaitLoad = ($rowLockTimeMs - $previousTimeMs) / 1000 / $elapsed;
+            $windowStartTimeMs = (int) ($previous['database_row_lock_window_start_time_ms'] ?? $previousTimeMs);
+            if ($windowStartTimeMs > $rowLockTimeMs || ! array_key_exists('database_row_lock_window_start_time_ms', $previous)) {
+                $windowStartTimeMs = $previousTimeMs;
+            }
+            $windowWaitLoad = ($rowLockTimeMs - $windowStartTimeMs) / 1000 / $windowElapsed;
+            $timeWindowComplete = $windowComplete && array_key_exists('database_row_lock_window_start_time_ms', $previous);
+        }
+
         $currentWaitStartedAt = 0;
         if ($currentWaits > 0) {
             $previousWaitStartedAt = (int) ($previous['database_current_wait_started_at'] ?? 0);
@@ -820,9 +860,18 @@ class PipelineSnapshotRepository
         $deadlockDelta = $deadlocks - (int) ($previous['database_deadlocks'] ?? $deadlocks) >= $deadlockHardCount;
         $persistentCurrentWait = $currentWaitStartedAt > 0
             && $now - $currentWaitStartedAt >= $currentWaitHardSeconds;
-        $burst = $delta >= $burstWaits && $elapsed <= $burstSeconds;
-        $instantHard = $instantRate >= $instantHardRate;
-        $windowHard = $windowComplete && $windowRate >= $hardRate;
+        if ($timeSignal) {
+            // Seconds blocked, not waits counted: a burst of short FK waits
+            // between parallel header chunks no longer trips the fail-safe.
+            $burst = $timeBaseline && $elapsed <= $burstSeconds
+                && ($rowLockTimeMs - $previousTimeMs) / 1000 >= $burstWaitSeconds;
+            $instantHard = $instantWaitLoad >= $instantHardLoad;
+            $windowHard = $timeWindowComplete && $windowWaitLoad >= $windowHardLoad;
+        } else {
+            $burst = $delta >= $burstWaits && $elapsed <= $burstSeconds;
+            $instantHard = $instantRate >= $instantHardRate;
+            $windowHard = $windowComplete && $windowRate >= $hardRate;
+        }
         // Deadlock-delta and burst triggers are single-sample counter deltas.
         // Alone they flipped the fleet into fail_safe for one ~20 s
         // generation at a time (74 of 1,047 cycles on 2026-12-13, 33 of them
@@ -862,6 +911,7 @@ class PipelineSnapshotRepository
         if ($windowComplete) {
             $windowStartedAt = $now;
             $windowStartCount = $rowLockWaits;
+            $windowStartTimeMs = max(0, $rowLockTimeMs ?? 0);
         }
 
         return [
@@ -876,6 +926,9 @@ class PipelineSnapshotRepository
             'database_current_wait_started_at' => $currentWaitStartedAt,
             'database_admission_safe' => $admissionSafe,
             'database_soft_breach_streak' => $softBreachStreak,
+            'database_row_lock_window_start_time_ms' => $windowStartTimeMs,
+            'database_row_lock_instant_wait_load' => $instantWaitLoad,
+            'database_row_lock_window_wait_load' => $windowWaitLoad,
         ];
     }
 
