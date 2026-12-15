@@ -128,6 +128,13 @@ class GetArticleRange extends Command
 
             $this->refreshSelectedProviderRange($groupMySQL['name'], $groupSummary);
             $selectedRange = $this->clampToSelectedProviderRange($firstArticle, $lastArticle, $groupSummary);
+            if ($mode === 'binaries' && ($selectedRange === null || $selectedRange[0] !== $firstArticle)) {
+                // The parent queued this range under its requested first
+                // article. A clamped or skipped range is never claimed under
+                // that key, so drop the queued entry rather than let it hold
+                // the cursor until it expires.
+                app(ArticleRangeFloor::class)->dequeue($mode, (int) $groupMySQL['id'], $firstArticle);
+            }
             if ($currentForward && $selectedRange !== [$firstArticle, $lastArticle]) {
                 throw new \RuntimeException('Provider range would clamp or omit the exact current-forward window.');
             }

@@ -625,6 +625,11 @@ return [
     // another child never read -- stored nowhere, queued for repair nowhere.
     // 0 disables the guard entirely and restores that behaviour.
     'binaries_article_range_floor_seconds' => max(0, (int) env('NNTMUX_BINARIES_ARTICLE_RANGE_FLOOR_SECONDS', 0)),
+
+    // Start a cycle's get_range windows a stride apart (0, 3, 6, ...) instead
+    // of side by side, so concurrent children rarely share a binary. Needs the
+    // range floor above, which queues every window before dispatch.
+    'binaries_interleave_ranges' => (bool) env('NNTMUX_BINARIES_INTERLEAVE_RANGES', true),
     // Failed fetches of the SAME range before it is written off, reported as
     // nntmux_worker_items_total{worker="binaries",item="article_range",result="written_off"}
     // and logged by article number. Bounded on purpose: a range that can never

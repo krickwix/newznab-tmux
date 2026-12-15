@@ -106,6 +106,26 @@ final class GetArticleRangeFloorCursorTest extends TestCase
         self::assertSame(1_000, $this->lastRecord());
     }
 
+    public function test_an_interleaved_cycle_cannot_carry_the_cursor_past_an_unstarted_range(): void
+    {
+        $floor = new ArticleRangeFloor;
+        // The parent queued the whole cycle, then started the high range
+        // first. The low one has no child yet; if the parent died now it
+        // would never get one this cycle.
+        $floor->queue(ArticleRangeFloor::LANE_FORWARD, 1, [[1_001, 1_200], [1_201, 1_400]]);
+        $floor->claim(ArticleRangeFloor::LANE_FORWARD, 1, 1_201, 1_400);
+        $floor->release(ArticleRangeFloor::LANE_FORWARD, 1, 1_201, 1_400);
+
+        $this->updateGroupRecords('binaries', 1_400);
+        self::assertSame(1_000, $this->lastRecord());
+
+        // Once the low range is read the cycle advances to its end.
+        $floor->claim(ArticleRangeFloor::LANE_FORWARD, 1, 1_001, 1_200);
+        $floor->release(ArticleRangeFloor::LANE_FORWARD, 1, 1_001, 1_200);
+        $this->updateGroupRecords('binaries', 1_200);
+        self::assertSame(1_400, $this->lastRecord());
+    }
+
     public function test_the_last_child_to_finish_advances_to_the_end_of_what_the_cycle_read(): void
     {
         $floor = new ArticleRangeFloor;

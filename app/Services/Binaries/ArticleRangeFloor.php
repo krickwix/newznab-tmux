@@ -74,6 +74,13 @@ class ArticleRangeFloor
 
     private const string STATE_DONE = 'done';
 
+    /**
+     * Registered by the parent before dispatch, not yet claimed by a child.
+     * Unread like in-flight, so it holds the cursor, but a child claiming it
+     * is not charged an attempt: nobody was fetching it.
+     */
+    private const string STATE_QUEUED = 'queued';
+
     public const string LANE_FORWARD = 'binaries';
 
     public const string LANE_BACKFILL = 'backfill';
@@ -149,6 +156,84 @@ class ArticleRangeFloor
                 'attempts' => $attempts,
                 'at' => time(),
             ];
+
+            return $entries;
+        });
+    }
+
+    /**
+     * Register a cycle's ranges before any child starts.
+     *
+     * Needed once the parent dispatches ranges out of order: a finished higher
+     * range may carry the cursor past a lower one still waiting in the queue,
+     * and a claim taken by its child only protects it from when that child
+     * starts. A parent killed in between would leave that range unread
+     * beneath the cursor. Queued entries hold the cursor until a child claims
+     * and settles them, and the next cycle starts at the lowest one, on the
+     * same boundary, so its child picks up the same key.
+     *
+     * An entry still queued when the next cycle queues it again was dispatched
+     * and never claimed -- its child failed before the claim -- so that counts
+     * as an attempt, and a range that never gets claimed is written off like
+     * one that never gets read. Entries in any other state are left alone.
+     *
+     * @param  list<array{0:int,1:int}>  $ranges  [first, last] pairs
+     */
+    public function queue(string $lane, int $groupId, array $ranges): void
+    {
+        if ($ranges === []) {
+            return;
+        }
+
+        $this->mutate($groupId, function (array $entries) use ($lane, $ranges): array {
+            foreach ($ranges as [$first, $last]) {
+                $key = self::rangeKey($lane, (int) $first);
+                $existing = $entries[$key] ?? null;
+                $attempts = (int) ($existing['attempts'] ?? 0);
+
+                if ($existing !== null && $existing['state'] !== self::STATE_QUEUED) {
+                    continue;
+                }
+
+                if ($existing !== null) {
+                    $attempts++;
+                    $this->telemetry->recordItem('binaries', 'article_range', 'abandoned');
+
+                    if ($attempts > $this->maxAttempts()) {
+                        unset($entries[$key]);
+                        $this->reportWriteOff((int) $first, (int) $last, $attempts - 1);
+
+                        continue;
+                    }
+                }
+
+                $entries[$key] = [
+                    'lane' => $lane,
+                    'first' => (int) $first,
+                    'last' => (int) $last,
+                    'state' => self::STATE_QUEUED,
+                    'attempts' => $attempts,
+                    'at' => time(),
+                ];
+            }
+
+            return $entries;
+        });
+    }
+
+    /**
+     * Drop a queued entry its child will not claim under this key, because the
+     * child clamped the range to the provider or found it outside the
+     * provider's range. Only a queued entry is removed.
+     */
+    public function dequeue(string $lane, int $groupId, int $first): void
+    {
+        $this->mutate($groupId, static function (array $entries) use ($lane, $first): array {
+            $key = self::rangeKey($lane, $first);
+
+            if (($entries[$key]['state'] ?? null) === self::STATE_QUEUED) {
+                unset($entries[$key]);
+            }
 
             return $entries;
         });
@@ -361,6 +446,13 @@ class ArticleRangeFloor
 
         foreach ($stored as $key => $entry) {
             if (! is_array($entry) || ! isset($entry['first'], $entry['last'], $entry['state'], $entry['attempts'], $entry['at'])) {
+                continue;
+            }
+
+            // A queued entry older than the TTL belongs to a cycle whose
+            // boundaries the current one no longer lands on, so no child will
+            // ever claim it. Dropping it bounds the hold to one TTL.
+            if ($entry['state'] === self::STATE_QUEUED && time() - (int) $entry['at'] > $this->ttl()) {
                 continue;
             }
 
