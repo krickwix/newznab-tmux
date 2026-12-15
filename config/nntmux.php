@@ -519,6 +519,18 @@ return [
         'database_row_lock_burst_waits' => min(10_000, max(1, (int) env('NNTMUX_ORCHESTRATOR_DB_ROW_LOCK_BURST_WAITS', 12))),
         'database_row_lock_burst_seconds' => min(120, max(10, (int) env('NNTMUX_ORCHESTRATOR_DB_ROW_LOCK_BURST_SECONDS', 60))),
         'database_row_lock_instant_hard_rate' => min(600.0, max(1.0, (float) env('NNTMUX_ORCHESTRATOR_DB_ROW_LOCK_INSTANT_HARD_RATE', 30.0))),
+        // What the row-lock fail-safe triggers measure. 'count' (default):
+        // waits per minute, as before. 'time': seconds spent waiting per
+        // second (Innodb_row_lock_time), so thousands of 6-10 ms FK waits
+        // no longer read as a lock storm while a real convoy (0.6 s/s over
+        // 15 min on 2026-11-26) still does. Admission block/reopen keep
+        // reading the count either way.
+        'database_row_lock_signal' => env('NNTMUX_ORCHESTRATOR_DB_ROW_LOCK_SIGNAL', 'count') === 'time' ? 'time' : 'count',
+        // 'time' signal: instant and window hard loads (seconds waited per
+        // second) and the soft burst (seconds waited within burst_seconds).
+        'database_row_lock_time_instant_hard_load' => min(64.0, max(0.05, (float) env('NNTMUX_ORCHESTRATOR_DB_ROW_LOCK_TIME_INSTANT_HARD_LOAD', 1.0))),
+        'database_row_lock_time_window_hard_load' => min(64.0, max(0.05, (float) env('NNTMUX_ORCHESTRATOR_DB_ROW_LOCK_TIME_WINDOW_HARD_LOAD', 0.5))),
+        'database_row_lock_time_burst_seconds' => min(3600.0, max(1.0, (float) env('NNTMUX_ORCHESTRATOR_DB_ROW_LOCK_TIME_BURST_SECONDS', 30.0))),
         'database_row_lock_hard_cooldown_seconds' => min(3600, max(60, (int) env('NNTMUX_ORCHESTRATOR_DB_ROW_LOCK_HARD_COOLDOWN_SECONDS', 600))),
         // New InnoDB deadlocks since the previous sample that count as a hard
         // breach. 1 keeps the historical any-deadlock behaviour.

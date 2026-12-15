@@ -1000,6 +1000,15 @@ class NntmuxPrometheusMetrics
         $lines[] = '# HELP nntmux_orchestrator_database_row_lock_window_rate_per_minute Completed contention-window row-lock wait rate.';
         $lines[] = '# TYPE nntmux_orchestrator_database_row_lock_window_rate_per_minute gauge';
         $lines[] = $this->metric('nntmux_orchestrator_database_row_lock_window_rate_per_minute', (float) ($contention['window_rate_per_minute'] ?? 0.0));
+        $lines[] = '# HELP nntmux_orchestrator_database_row_lock_time_seconds Cumulative InnoDB row-lock wait time observed by the controller.';
+        $lines[] = '# TYPE nntmux_orchestrator_database_row_lock_time_seconds gauge';
+        $lines[] = $this->metric('nntmux_orchestrator_database_row_lock_time_seconds', (float) ((int) ($contention['row_lock_time_ms'] ?? 0) / 1000));
+        $lines[] = '# HELP nntmux_orchestrator_database_row_lock_instant_wait_load Row-lock seconds waited per second since the prior controller sample.';
+        $lines[] = '# TYPE nntmux_orchestrator_database_row_lock_instant_wait_load gauge';
+        $lines[] = $this->metric('nntmux_orchestrator_database_row_lock_instant_wait_load', (float) ($contention['instant_wait_load'] ?? 0.0));
+        $lines[] = '# HELP nntmux_orchestrator_database_row_lock_window_wait_load Row-lock seconds waited per second over the contention window.';
+        $lines[] = '# TYPE nntmux_orchestrator_database_row_lock_window_wait_load gauge';
+        $lines[] = $this->metric('nntmux_orchestrator_database_row_lock_window_wait_load', (float) ($contention['window_wait_load'] ?? 0.0));
         $lines[] = '# HELP nntmux_orchestrator_database_admission_blocked Whether contention hysteresis blocks new supply.';
         $lines[] = '# TYPE nntmux_orchestrator_database_admission_blocked gauge';
         $lines[] = $this->metric('nntmux_orchestrator_database_admission_blocked', ($contention['admission_blocked'] ?? true) ? 1 : 0);

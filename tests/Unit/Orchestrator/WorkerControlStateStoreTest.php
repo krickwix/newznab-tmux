@@ -123,6 +123,10 @@ final class WorkerControlStateStoreTest extends TestCase
             releaseCreatedTotal: 67,
             databaseSoftBreachStreak: 1,
             releaseCreatedSamples: [[1, 60], [7, 67]],
+            databaseRowLockTimeMs: 90_500,
+            databaseRowLockWindowStartTimeMs: 88_000,
+            databaseRowLockInstantWaitLoad: 0.125,
+            databaseRowLockWindowWaitLoad: 0.04,
         ));
 
         self::assertSame([
@@ -156,6 +160,10 @@ final class WorkerControlStateStoreTest extends TestCase
             'database_current_wait_started_at' => 75,
             'database_admission_safe' => false,
             'database_soft_breach_streak' => 1,
+            'database_row_lock_time_ms' => 90_500,
+            'database_row_lock_window_start_time_ms' => 88_000,
+            'database_row_lock_instant_wait_load' => 0.125,
+            'database_row_lock_window_wait_load' => 0.04,
             'observed_at' => 7,
         ], $store->previousSnapshot());
     }

@@ -124,6 +124,14 @@ final readonly class PipelineSnapshot
         // snapshot was not captured by the repository: nothing is decided.
         /** @var array{open: bool, candidate: array<string, mixed>|null}|null */
         public ?array $backfillWindow = null,
+        // Cumulative Innodb_row_lock_time (ms) and the wait-time load it
+        // gives: seconds spent waiting on row locks per wall-clock second,
+        // i.e. the average number of sessions blocked. The fail-safe reads
+        // these instead of the wait count when the row-lock signal is 'time'.
+        public int $databaseRowLockTimeMs = 0,
+        public int $databaseRowLockWindowStartTimeMs = 0,
+        public float $databaseRowLockInstantWaitLoad = 0.0,
+        public float $databaseRowLockWindowWaitLoad = 0.0,
     ) {}
 
     public function withPermitOutcome(
@@ -223,6 +231,10 @@ final readonly class PipelineSnapshot
             backlogPressureGrowthPerMinute: $this->backlogPressureGrowthPerMinute,
             backlogGrowthSamples: $this->backlogGrowthSamples,
             backfillWindow: $this->backfillWindow,
+            databaseRowLockTimeMs: $this->databaseRowLockTimeMs,
+            databaseRowLockWindowStartTimeMs: $this->databaseRowLockWindowStartTimeMs,
+            databaseRowLockInstantWaitLoad: $this->databaseRowLockInstantWaitLoad,
+            databaseRowLockWindowWaitLoad: $this->databaseRowLockWindowWaitLoad,
         );
     }
 
