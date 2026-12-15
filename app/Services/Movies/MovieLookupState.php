@@ -28,7 +28,7 @@ final class MovieLookupState
                 return null;
             }
 
-            $state = DB::table('movie_lookup_states')->where('release_id', $releaseId)->lockForUpdate()->first();
+            $state = $this->lockedState($releaseId);
             if ($state !== null && ! $this->snapshotMatches($state, $release)) {
                 DB::table('movie_lookup_states')->where('release_id', $releaseId)->delete();
                 $state = null;
@@ -77,7 +77,7 @@ final class MovieLookupState
             $release = Release::query()->whereKey($releaseId)->lockForUpdate()->first([
                 'id', 'imdbid', 'searchname', 'categories_id',
             ]);
-            $state = DB::table('movie_lookup_states')->where('release_id', $releaseId)->lockForUpdate()->first();
+            $state = $this->lockedState($releaseId);
             if ($release === null || ! $this->hasCurrentClaim($state, $release, $claimToken)) {
                 return null;
             }
@@ -125,7 +125,7 @@ final class MovieLookupState
             $release = Release::query()->whereKey($releaseId)->lockForUpdate()->first([
                 'id', 'imdbid', 'searchname', 'categories_id',
             ]);
-            $state = DB::table('movie_lookup_states')->where('release_id', $releaseId)->lockForUpdate()->first();
+            $state = $this->lockedState($releaseId);
 
             return $release !== null
                 && $this->hasCurrentClaim($state, $release, $claimToken)
@@ -154,7 +154,7 @@ final class MovieLookupState
             $release = Release::query()->whereKey($releaseId)->lockForUpdate()->first([
                 'id', 'imdbid', 'searchname', 'categories_id', 'movieinfo_id',
             ]);
-            $state = DB::table('movie_lookup_states')->where('release_id', $releaseId)->lockForUpdate()->first();
+            $state = $this->lockedState($releaseId);
             // A movieinfo_id on its own does not mean the release is resolved.
             // 167 of the 202 rows sitting at status 'claimed' were exactly
             // this: imdbid IS NULL with movieinfo_id > 0, a movie row linked
@@ -219,7 +219,7 @@ final class MovieLookupState
             $release = Release::query()->whereKey($releaseId)->lockForUpdate()->first([
                 'id', 'imdbid', 'searchname', 'categories_id',
             ]);
-            $state = DB::table('movie_lookup_states')->where('release_id', $releaseId)->lockForUpdate()->first();
+            $state = $this->lockedState($releaseId);
             if ($release === null || ! $this->hasCurrentClaim($state, $release, $claimToken)) {
                 return false;
             }
@@ -270,6 +270,27 @@ final class MovieLookupState
      * movieinfo_needs_repair_sql() takes the mirror-image view of the other
      * half, where the imdbid is known and the movieinfo link is missing.
      */
+    /**
+     * Read a release's state row, locking it only when it exists.
+     *
+     * Every writer of movie_lookup_states locks the parent releases row
+     * first, so that lock already serialises all transitions of one
+     * release. A FOR UPDATE on a missing primary key takes an InnoDB gap
+     * lock under REPEATABLE READ, and two claims for neighbouring
+     * releases then deadlock on each other's insert intention: the
+     * hourly 3+ deadlock bursts that tripped the orchestrator fail-safe
+     * on 2026-12-15. The plain read takes no lock; an existing row is
+     * then re-read with a record lock only.
+     */
+    private function lockedState(int $releaseId): ?object
+    {
+        if (! DB::table('movie_lookup_states')->where('release_id', $releaseId)->exists()) {
+            return null;
+        }
+
+        return DB::table('movie_lookup_states')->where('release_id', $releaseId)->lockForUpdate()->first();
+    }
+
     private function hasResolvedMovieLink(Release $release): bool
     {
         return $release->movieinfo_id !== null
