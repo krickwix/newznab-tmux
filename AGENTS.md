@@ -85,7 +85,7 @@ PHPUnit only (no Pest). Create tests: `php artisan make:test --phpunit {name}`
 ### Config
 - App configs: `config/nntmux*.php`, `config/tmux.php`, `config/search.php`
 - Never `env()` outside config - use `config('key')`
-- **Whenever you add or rename an `env()` key — in any file, whether under `config/*.php` or anywhere else in the codebase — you MUST also add it (with a sensible default and a short comment) to `.env.example`.** Treat any new env setting without the matching `.env.example` entry as an incomplete task.
+- When you add or rename an `env()` key anywhere in the codebase, add it to `.env.example` with a sensible default and a short comment; a new setting without that entry is unfinished.
 - Runtime settings: `Settings::settingValue()`
 - Laravel 13 route/middleware wiring lives in `bootstrap/app.php`; use that file when adding route groups, aliases, or middleware (for example the `/rss` mount)
 - Custom global middleware in `app/Http/Middleware/`: `DegradeWhenRedisUnreachable` (prepended; short-circuits requests when Redis is down via `StatusProbes`), `BlockAbusiveServices` (blocks AIOStreams, Oracle Cloud, UsenetStreamer, Cloudflare WARP), `NoCacheForAuthenticatedUsers` (CDN cache busting), `ContentSecurityPolicy`, `EnforceSessionToken`, `TrustedDevice2FAMiddleware`
@@ -112,7 +112,7 @@ PHPUnit only (no Pest). Create tests: `php artisan make:test --phpunit {name}`
 
 ## Code Formatting & Quality
 
-**After every code change, run all of the following before considering a task done:**
+After every code change, run all of the following before you call the task done:
 
 ### 1. Apply style fixes to changed PHP files
 ```bash
@@ -128,10 +128,10 @@ PHPUnit only (no Pest). Create tests: `php artisan make:test --phpunit {name}`
 
 ### 3. Check for syntax / lint errors
 ```bash
-find app -name "*.php" | xargs php -l  # PHP syntax lint on all changed files
+find app -name "*.php" | xargs php -l  # PHP syntax lint on every file under app/
 ```
 
-> **These steps are mandatory.** Run them before considering any task done. Do not wait for the pre-commit hook to catch formatting or type errors. If PHPStan reports new errors introduced by your changes, fix them before finishing. If you add a PHPStan baseline entry, document why.
+> Run these yourself rather than relying on the pre-commit hook. Fix any new PHPStan errors your change introduces; if you add a baseline entry, document why.
 
 ## Pre-commit (CaptainHook)
 
