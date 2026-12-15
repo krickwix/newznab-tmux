@@ -261,4 +261,47 @@ class MovieLookupStateTest extends ImdbScraperTestCase
             'reason_code' => 'no_match',
         ]);
     }
+
+    #[Test]
+    public function claiming_a_release_without_a_state_row_takes_no_locking_read_on_the_state_table(): void
+    {
+        $queries = $this->stateSelects(fn () => (new MovieLookupState)->claim(1));
+
+        $this->assertCount(2, $queries, implode("\n", $queries));
+        foreach ($queries as $sql) {
+            $this->assertStringContainsString('exists', strtolower($sql));
+        }
+    }
+
+    #[Test]
+    public function an_existing_state_row_is_read_again_with_the_locking_read(): void
+    {
+        $state = new MovieLookupState;
+        $token = $state->claim(1);
+        $this->assertNotNull($token);
+
+        $queries = $this->stateSelects(fn () => $state->complete(1, $token));
+
+        $this->assertCount(2, $queries, implode("\n", $queries));
+        $this->assertStringContainsString('exists', strtolower($queries[0]));
+        $this->assertStringNotContainsString('exists', strtolower($queries[1]));
+        $this->assertDatabaseMissing('movie_lookup_states', ['release_id' => 1]);
+    }
+
+    /**
+     * @return list<string> the SELECTs on movie_lookup_states run by $action
+     */
+    private function stateSelects(callable $action): array
+    {
+        $queries = [];
+        DB::listen(function ($query) use (&$queries): void {
+            $sql = $query->sql;
+            if (str_starts_with(strtolower(ltrim($sql)), 'select') && str_contains($sql, 'movie_lookup_states')) {
+                $queries[] = $sql;
+            }
+        });
+        $action();
+
+        return $queries;
+    }
 }
