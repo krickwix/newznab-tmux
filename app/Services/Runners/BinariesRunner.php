@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Services\Runners;
 
 use App\Models\Settings;
+use App\Services\Binaries\ArticleRangeFloor;
 use App\Services\Orchestrator\BackfillWindow;
 use App\Services\Orchestrator\BackfillWindowPause;
 use Illuminate\Support\Facades\DB;
@@ -77,7 +78,7 @@ class BinariesRunner extends BaseRunner
 
         $groups = DB::select(
             '
-            SELECT g.name AS groupname, g.last_record AS our_last,
+            SELECT g.id AS group_id, g.name AS groupname, g.last_record AS our_last,
                 a.last_record AS their_last, g.last_updated AS last_updated
             FROM usenet_groups g
             INNER JOIN short_groups a ON g.active = 1 AND g.name = a.name
@@ -91,10 +92,20 @@ class BinariesRunner extends BaseRunner
             return;
         }
 
+        $interleave = $this->interleaveRanges($maxProcesses);
+        $rangeFloor = $interleave ? app(ArticleRangeFloor::class) : null;
+
         $i = 1;
         $queues = [];
         foreach ($groups as $group) {
-            foreach ($this->safeBinaryQueueEntries($group, $maxMessages, $maxHeaders) as $queueFactory) {
+            $ranges = $this->safeBinaryRanges($group, $maxMessages, $maxHeaders);
+            if ($rangeFloor !== null && \count($ranges) > 1 && (int) ($group->group_id ?? 0) > 0) {
+                // Out-of-order dispatch is only safe with every range held
+                // before the first child starts; see ArticleRangeFloor::queue().
+                $rangeFloor->queue(ArticleRangeFloor::LANE_FORWARD, (int) $group->group_id, $ranges);
+            }
+            $parallel = $interleave ? $maxProcesses : 1;
+            foreach ($this->safeBinaryQueueEntries($group, $maxMessages, $maxHeaders, $parallel) as $queueFactory) {
                 $queues[$i] = $queueFactory($i);
                 $i++;
             }
@@ -185,44 +196,21 @@ class BinariesRunner extends BaseRunner
     /**
      * @return list<callable(int): string>
      */
-    public function safeBinaryQueueEntries(object $group, int $maxMessages, int $maxHeaders): array
+    public function safeBinaryQueueEntries(object $group, int $maxMessages, int $maxHeaders, int $parallel = 1): array
     {
-        if ((int) $group->our_last === 0) {
+        $ranges = $this->safeBinaryRanges($group, $maxMessages, $maxHeaders);
+        if ($ranges === []) {
             return [
                 static fn (int $index): string => sprintf('update_group_headers  %s', $group->groupname),
             ];
         }
-
-        $count = (int) $group->their_last - (int) $group->our_last - 20000; // skip first 20k
-        if ($count <= $maxMessages * 2) {
-            return [
-                static fn (int $index): string => sprintf('update_group_headers  %s', $group->groupname),
-            ];
-        }
-
-        $limit = min($count, $maxHeaders);
-        $fullChunks = (int) floor($limit / $maxMessages);
-        $remaining = (int) ($limit - $fullChunks * $maxMessages);
 
         $queues = [
             static fn (int $index): string => sprintf('part_repair  %s', $group->groupname),
         ];
 
-        for ($j = 0; $j < $fullChunks; $j++) {
-            $start = (int) $group->our_last + $j * $maxMessages + 1;
-            $end = (int) $group->our_last + $j * $maxMessages + $maxMessages;
-            $queues[] = static fn (int $index): string => sprintf(
-                'get_range  binaries  %s  %s  %s  %s',
-                $group->groupname,
-                $start,
-                $end,
-                $index
-            );
-        }
-
-        if ($remaining > 0) {
-            $start = (int) $group->our_last + $fullChunks * $maxMessages + 1;
-            $end = $start + $remaining - 1;
+        foreach (self::dispatchOrder(\count($ranges), $parallel) as $j) {
+            [$start, $end] = $ranges[$j];
             $queues[] = static fn (int $index): string => sprintf(
                 'get_range  binaries  %s  %s  %s  %s',
                 $group->groupname,
@@ -233,6 +221,87 @@ class BinariesRunner extends BaseRunner
         }
 
         return $queues;
+    }
+
+    /**
+     * The get_range windows of one cycle for a group, lowest first, or [] when
+     * the group is fetched by one sequential update_group_headers child.
+     *
+     * @return list<array{0:int,1:int}>
+     */
+    public function safeBinaryRanges(object $group, int $maxMessages, int $maxHeaders): array
+    {
+        if ((int) $group->our_last === 0) {
+            return [];
+        }
+
+        $count = (int) $group->their_last - (int) $group->our_last - 20000; // skip first 20k
+        if ($count <= $maxMessages * 2) {
+            return [];
+        }
+
+        $limit = min($count, $maxHeaders);
+        $fullChunks = (int) floor($limit / $maxMessages);
+        $remaining = (int) ($limit - $fullChunks * $maxMessages);
+
+        $ranges = [];
+        for ($j = 0; $j < $fullChunks; $j++) {
+            $start = (int) $group->our_last + $j * $maxMessages + 1;
+            $ranges[] = [$start, $start + $maxMessages - 1];
+        }
+
+        if ($remaining > 0) {
+            $start = (int) $group->our_last + $fullChunks * $maxMessages + 1;
+            $ranges[] = [$start, $start + $remaining - 1];
+        }
+
+        return $ranges;
+    }
+
+    /**
+     * Start order for a group's ranges, spread so the children running at
+     * once read windows a stride apart instead of side by side.
+     *
+     * Neighbouring windows share multi-part posts. Run side by side, their
+     * children insert parts for the same binaries rows while a sibling's
+     * post-commit part-count UPDATE holds those rows exclusively, and every
+     * parts INSERT needs a shared lock on its parent for the foreign key. The
+     * waits are ~10 ms each but arrive in bursts the orchestrator's fail-safe
+     * counts. With 20 ranges on 8 processes the stride is 3: 0, 3, 6, ... 18,
+     * then 1, 4, ... 19, then 2, 5, ... 17.
+     *
+     * @return list<int>
+     */
+    public static function dispatchOrder(int $count, int $parallel): array
+    {
+        if ($count <= 0) {
+            return [];
+        }
+        if ($parallel < 2 || $count < 3) {
+            return range(0, $count - 1);
+        }
+
+        $stride = (int) ceil($count / $parallel);
+        $order = [];
+        for ($offset = 0; $offset < $stride; $offset++) {
+            for ($j = $offset; $j < $count; $j += $stride) {
+                $order[] = $j;
+            }
+        }
+
+        return $order;
+    }
+
+    /**
+     * Interleave only when the range floor is on: it is what keeps the cursor
+     * from passing a queued range (NNTMUX_BINARIES_INTERLEAVE_RANGES=false
+     * restores ascending order).
+     */
+    private function interleaveRanges(int $maxProcesses): bool
+    {
+        return $maxProcesses > 1
+            && (bool) config('nntmux.binaries_interleave_ranges', true)
+            && app(ArticleRangeFloor::class)->enabled();
     }
 
     /**

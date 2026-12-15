@@ -346,6 +346,87 @@ final class ArticleRangeFloorTest extends TestCase
         self::assertSame(0, $this->items()['article_range']['abandoned']);
     }
 
+    public function test_a_queued_range_holds_the_cursor_before_its_child_starts(): void
+    {
+        $floor = new ArticleRangeFloor;
+        $floor->queue(ArticleRangeFloor::LANE_FORWARD, 5, [[1_000, 1_199], [1_200, 1_399], [1_400, 1_599]]);
+
+        // Interleaved dispatch runs 1400-1599 before 1000-1199 has a child.
+        $floor->claim(ArticleRangeFloor::LANE_FORWARD, 5, 1_400, 1_599);
+        $floor->release(ArticleRangeFloor::LANE_FORWARD, 5, 1_400, 1_599);
+
+        self::assertSame(999, $floor->floorFor(5), 'An unstarted lower range must hold the cursor.');
+    }
+
+    public function test_claiming_a_queued_range_is_not_charged_as_a_death(): void
+    {
+        $floor = new ArticleRangeFloor;
+        $floor->queue(ArticleRangeFloor::LANE_FORWARD, 5, [[1_000, 1_199]]);
+        $floor->claim(ArticleRangeFloor::LANE_FORWARD, 5, 1_000, 1_199);
+        $floor->release(ArticleRangeFloor::LANE_FORWARD, 5, 1_000, 1_199);
+
+        self::assertNull($floor->floorFor(5));
+        self::assertSame(0, (int) ($this->items()['article_range']['abandoned'] ?? 0));
+    }
+
+    public function test_queueing_leaves_claimed_and_read_ranges_alone(): void
+    {
+        $floor = new ArticleRangeFloor;
+        $floor->claim(ArticleRangeFloor::LANE_FORWARD, 5, 1_000, 1_199);
+        $floor->claim(ArticleRangeFloor::LANE_FORWARD, 5, 1_200, 1_399);
+        $floor->release(ArticleRangeFloor::LANE_FORWARD, 5, 1_200, 1_399);
+
+        $floor->queue(ArticleRangeFloor::LANE_FORWARD, 5, [[1_000, 1_199], [1_200, 1_399]]);
+
+        // The dead in-flight claim is still charged when re-claimed, exactly
+        // as without queueing; the read range stays read.
+        $floor->claim(ArticleRangeFloor::LANE_FORWARD, 5, 1_000, 1_199);
+        self::assertSame(1, $this->items()['article_range']['abandoned']);
+        self::assertSame(1_399, $floor->readMaxFor(5));
+    }
+
+    public function test_a_range_that_is_never_claimed_is_written_off(): void
+    {
+        $floor = new ArticleRangeFloor;
+
+        // Each cycle queues it again and its child dies before claiming: the
+        // same three-attempt budget markFailed() gives a range.
+        for ($cycle = 1; $cycle <= 4; $cycle++) {
+            $floor->queue(ArticleRangeFloor::LANE_FORWARD, 5, [[1_000, 1_199]]);
+            self::assertSame(999, $floor->floorFor(5), 'Cycle '.$cycle.' should still hold.');
+        }
+        $floor->queue(ArticleRangeFloor::LANE_FORWARD, 5, [[1_000, 1_199]]);
+
+        self::assertNull($floor->floorFor(5));
+        self::assertSame(1, $this->items()['article_range']['written_off']);
+    }
+
+    public function test_dequeue_removes_only_a_queued_entry(): void
+    {
+        $floor = new ArticleRangeFloor;
+        $floor->queue(ArticleRangeFloor::LANE_FORWARD, 5, [[1_000, 1_199], [1_200, 1_399]]);
+        $floor->claim(ArticleRangeFloor::LANE_FORWARD, 5, 1_200, 1_399);
+
+        $floor->dequeue(ArticleRangeFloor::LANE_FORWARD, 5, 1_000);
+        $floor->dequeue(ArticleRangeFloor::LANE_FORWARD, 5, 1_200);
+
+        self::assertSame(1_199, $floor->floorFor(5), 'The in-flight claim must survive a dequeue.');
+    }
+
+    public function test_a_stale_queued_entry_expires_with_the_ttl(): void
+    {
+        $floor = new ArticleRangeFloor;
+        $this->travelTo(now());
+        $floor->queue(ArticleRangeFloor::LANE_FORWARD, 5, [[1_000, 1_199]]);
+        $floor->claim(ArticleRangeFloor::LANE_FORWARD, 5, 5_000, 5_199);
+
+        $this->travel(3_601)->seconds();
+        // Keep the key itself alive, as a busy group does.
+        $floor->claim(ArticleRangeFloor::LANE_FORWARD, 5, 5_000, 5_199);
+
+        self::assertSame(4_999, $floor->floorFor(5));
+    }
+
     public function test_the_guard_is_off_by_default(): void
     {
         config(['nntmux.binaries_article_range_floor_seconds' => 0]);
