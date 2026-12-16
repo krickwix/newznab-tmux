@@ -284,7 +284,14 @@ class MovieBrowseService
                     continue;
                 }
                 if ($bb === 'rating') {
-                    $bbv .= '.';
+                    // The form offers "N+" (minimum rating). movieinfo.rating is a string
+                    // column holding mostly whole numbers ('7', '10', '6.67'), so compare
+                    // numerically instead of the old LIKE '%N.%' that missed '7' and '8'.
+                    if (preg_match('/^(10|[1-9])(\.\d+)?$/', $bbv)) {
+                        $browseBy .= " AND m.rating != '' AND CAST(m.rating AS DECIMAL(4,2)) >= ".(float) $bbv;
+                    }
+
+                    continue;
                 }
                 if ($bb === 'imdb') {
                     $browseBy .= ' AND m.imdbid = '.escapeString($bbv);
