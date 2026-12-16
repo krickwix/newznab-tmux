@@ -13,6 +13,7 @@ use App\Models\Release;
 use App\Models\Settings;
 use App\Services\IGDB\Exceptions\IgdbHttpException;
 use App\Services\Releases\ReleaseBrowseService;
+use App\Support\SearchIndexSync;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Carbon;
@@ -437,6 +438,8 @@ class GamesService
                 'trailer' => $trailerUrl,
                 'genres_id' => $genreID,
             ]);
+
+        SearchIndexSync::secondary(SecondarySearchIndex::Games, $id);
     }
 
     /**
@@ -650,6 +653,9 @@ class GamesService
                 }
 
                 DB::commit();
+
+                // Query-builder writes fire no model events: index after commit.
+                SearchIndexSync::secondary(SecondarySearchIndex::Games, (int) $gamesId);
 
                 // Cache the successful lookup
                 Cache::put("game_lookup:{$titleKey}", $game, self::GAME_CACHE_TTL);

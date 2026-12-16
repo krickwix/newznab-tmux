@@ -1203,18 +1203,6 @@ parameters:
 			path: app/Services/SteamService.php
 
 		-
-			message: '#^Method App\\Services\\SteamService\:\:populateSteamAppsTable\(\) should return list\<array\<string, mixed\>\> but returns array\{inserted\: 0, updated\: 0, skipped\: 0, errors\: 0\}\.$#'
-			identifier: return.type
-			count: 1
-			path: app/Services/SteamService.php
-
-		-
-			message: '#^Method App\\Services\\SteamService\:\:populateSteamAppsTable\(\) should return list\<array\<string, mixed\>\> but returns array\{inserted\: int\<0, max\>, updated\: 0, skipped\: int\<0, max\>, errors\: int\<0, max\>\}\.$#'
-			identifier: return.type
-			count: 1
-			path: app/Services/SteamService.php
-
-		-
 			message: '#^Method App\\Services\\SteamService\:\:tokenize\(\) should return array\<string, mixed\> but returns list\<string\>\.$#'
 			identifier: return.type
 			count: 1

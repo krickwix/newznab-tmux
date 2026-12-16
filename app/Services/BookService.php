@@ -15,6 +15,7 @@ use App\Services\Releases\ReleaseBrowseService;
 use App\Support\BookMatchScorer;
 use App\Support\Data\BookParseResult;
 use App\Support\MetadataSearchLookup;
+use App\Support\SearchIndexSync;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -348,7 +349,7 @@ class BookService
         mixed $publishdate,
         int $cover
     ): bool {
-        return BookInfo::query()->where('id', $id)->update([
+        $updated = BookInfo::query()->where('id', $id)->update([
             'title' => $title,
             'asin' => $asin,
             'url' => $url,
@@ -357,6 +358,10 @@ class BookService
             'publishdate' => $publishdate,
             'cover' => $cover,
         ]) > 0;
+
+        SearchIndexSync::secondary(SecondarySearchIndex::Books, $id);
+
+        return $updated;
     }
 
     /**
@@ -897,6 +902,9 @@ class BookService
                 ]
             );
         }
+
+        // Query-builder writes fire no model events: index explicitly.
+        SearchIndexSync::secondary(SecondarySearchIndex::Books, (int) $bookId);
 
         if ($bookId && $bookId !== -2) {
             if ($this->echooutput) {

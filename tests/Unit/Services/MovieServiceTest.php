@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tests\Unit\Services;
 
 use aharen\OMDbAPI;
+use App\Facades\Search;
 use App\Models\MovieInfo;
 use App\Models\Release;
 use App\Services\ImdbScraper;
@@ -142,6 +143,24 @@ class MovieServiceTest extends ImdbScraperTestCase
         $this->assertNotNull($movie);
         $this->assertSame('0137523', $movie->imdbid);
         $this->assertSame('Example Movie', $movie->title);
+    }
+
+    #[Test]
+    public function it_indexes_the_movie_in_search_after_each_upsert(): void
+    {
+        Cache::flush();
+
+        // upsert() fires no model events, so update() must push the row itself.
+        Search::shouldReceive('updateMovie')->twice()->with(1);
+
+        $service = new MovieService;
+        $service->echooutput = false;
+
+        $service->update(['imdbid' => '0133093', 'title' => 'The Matrix', 'year' => '1999', 'cover' => 1]);
+        $service->update(['imdbid' => '0133093', 'title' => 'The Matrix', 'year' => '1999', 'plot' => 'Neo.', 'cover' => 1]);
+
+        $this->assertSame(1, MovieInfo::query()->count());
+        $this->assertSame('Neo.', MovieInfo::query()->value('plot'));
     }
 
     #[Test]
