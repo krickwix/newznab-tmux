@@ -13,6 +13,7 @@ use App\Models\Release;
 use App\Models\Settings;
 use App\Services\Releases\ReleaseBrowseService;
 use App\Support\MetadataSearchLookup;
+use App\Support\SearchIndexSync;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 
@@ -367,6 +368,8 @@ class MusicService
             'cover' => $cover,
             'genres_id' => $genres_id,
         ]);
+
+        SearchIndexSync::secondary(SecondarySearchIndex::Music, $id);
     }
 
     /**
@@ -429,6 +432,9 @@ class MusicService
                 'cover' => $mus['cover'],
             ]);
         }
+
+        // Query-builder writes fire no model events: index explicitly.
+        SearchIndexSync::secondary(SecondarySearchIndex::Music, (int) $musicId);
 
         if ($musicId) {
             if ($this->echooutput) {

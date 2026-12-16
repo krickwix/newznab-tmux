@@ -14,6 +14,7 @@ use App\Services\Movies\MovieLookupState;
 use App\Services\Releases\ReleaseBrowseService;
 use App\Services\TvProcessing\Providers\TraktProvider;
 use App\Support\ReleaseSearchIndexSync;
+use App\Support\SearchIndexSync;
 use GuzzleHttp\Client;
 use GuzzleHttp\Exception\GuzzleException;
 use Illuminate\Support\Carbon;
@@ -332,6 +333,9 @@ class MovieService
                     MovieInfo::query()->where('imdbid', $imdbIdForCover)->update(['cover' => 1]);
                 }
             }
+
+            // upsert() fires no model events, so MovieInfoObserver never sees this write.
+            SearchIndexSync::movieByImdbId($imdbIdForCover);
         }
 
         return true;

@@ -13,6 +13,7 @@ use App\Models\Release;
 use App\Models\Settings;
 use App\Services\IGDB\Exceptions\IgdbHttpException;
 use App\Support\MetadataSearchLookup;
+use App\Support\SearchIndexSync;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -400,6 +401,8 @@ class ConsoleService
                 'genres_id' => $genresId,
                 'review' => $review,
             ]);
+
+        SearchIndexSync::secondary(SecondarySearchIndex::Console, $id);
     }
 
     // ========================================
@@ -700,6 +703,9 @@ class ConsoleService
             if ($con['cover'] === 1) {
                 $con['cover'] = $this->imageService->saveImage((string) $consoleId, $con['coverurl'], $this->imgSavePath, 250, 250);
             }
+
+            // insertGetId() fires no model events: index explicitly.
+            SearchIndexSync::secondary(SecondarySearchIndex::Console, (int) $consoleId);
         } else {
             $consoleId = $check['id'];
 
