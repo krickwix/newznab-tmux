@@ -164,9 +164,10 @@ class BrowseController extends BasePageController
     {
         if ($request->has('g')) {
             $group = $request->input('g');
+            $orderBy = $request->has('ob') && \in_array($request->input('ob'), $this->releaseBrowseService->getBrowseOrdering(), true) ? $request->input('ob') : '';
             $page = $request->has('page') && is_numeric($request->input('page')) ? $request->input('page') : 1;
             $offset = ($page - 1) * config('nntmux.items_per_page');
-            $rslt = $this->releaseBrowseService->getBrowseRange($page, [-1], $offset, config('nntmux.items_per_page'), '', -1, (array) $this->userdata->categoryexclusions, $group);
+            $rslt = $this->releaseBrowseService->getBrowseRange($page, [-1], $offset, config('nntmux.items_per_page'), $orderBy, -1, (array) $this->userdata->categoryexclusions, $group);
             $results = $this->paginate($rslt ?? [], $rslt[0]->_totalcount ?? 0, config('nntmux.items_per_page'), $page, $request->url(), $request->query());
 
             $this->viewData = array_merge($this->viewData, [

@@ -19,13 +19,28 @@ class SearchSuggestController extends Controller
     }
 
     /**
+     * Only the releases and predb indexes may be queried; anything else falls back to releases.
+     */
+    private function resolveIndex(Request $request): string
+    {
+        $releases = $this->searchEngine->getReleasesIndex();
+        $requested = $request->input('index');
+
+        if (is_string($requested) && $requested === $this->searchEngine->getPredbIndex()) {
+            return $requested;
+        }
+
+        return $releases;
+    }
+
+    /**
      * Get autocomplete suggestions for search input.
      */
     public function autocomplete(Request $request): JsonResponse
     {
-        $query = $request->input('q', '');
+        $query = trim((string) (is_scalar($request->input('q')) ? $request->input('q') : ''));
         // Use the index from search engine config, or allow override via request
-        $index = $request->input('index') ?? $this->searchEngine->getReleasesIndex();
+        $index = $this->resolveIndex($request);
 
         // Rate limiting: 60 requests per minute per IP
         $key = 'autocomplete:'.$request->ip();
@@ -73,8 +88,8 @@ class SearchSuggestController extends Controller
      */
     public function suggest(Request $request): JsonResponse
     {
-        $query = $request->input('q', '');
-        $index = $request->input('index') ?? $this->searchEngine->getReleasesIndex();
+        $query = trim((string) (is_scalar($request->input('q')) ? $request->input('q') : ''));
+        $index = $this->resolveIndex($request);
 
         // Rate limiting: 30 requests per minute per IP
         $key = 'suggest:'.$request->ip();
@@ -130,8 +145,8 @@ class SearchSuggestController extends Controller
      */
     public function searchAssist(Request $request): JsonResponse
     {
-        $query = $request->input('q', '');
-        $index = $request->input('index') ?? $this->searchEngine->getReleasesIndex();
+        $query = trim((string) (is_scalar($request->input('q')) ? $request->input('q') : ''));
+        $index = $this->resolveIndex($request);
 
         // Rate limiting
         $key = 'searchassist:'.$request->ip();

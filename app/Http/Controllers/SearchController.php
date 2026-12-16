@@ -45,7 +45,7 @@ class SearchController extends BasePageController
 
         $ordering = $this->releaseBrowseService->getBrowseOrdering();
         $orderBy = ($request->has('ob') && \in_array($request->input('ob'), $ordering, true) ? $request->input('ob') : '');
-        $page = $request->has('page') && is_numeric($request->input('page')) ? $request->input('page') : 1;
+        $page = $request->has('page') && is_numeric($request->input('page')) ? max(1, (int) $request->input('page')) : 1;
         $offset = ($page - 1) * config('nntmux.items_per_page');
 
         $subject = '';
@@ -130,12 +130,10 @@ class SearchController extends BasePageController
         if ($request->has('group')) {
             $searchVars['searchadvgroups'] = (string) $request->input('group');
         }
-        if ($request->has('minsize')) {
-            $searchVars['searchadvsizefrom'] = (string) $request->input('minsize');
-        }
-        if ($request->has('maxsize')) {
-            $searchVars['searchadvsizeto'] = (string) $request->input('maxsize');
-        }
+        // The form's minsize/maxsize are megabytes; searchadvsizefrom/to are legacy
+        // size-bucket ids (1-11), so the two must not share a parameter.
+        $minSizeBytes = $this->megabytesToBytes($request->input('minsize'));
+        $maxSizeBytes = $this->megabytesToBytes($request->input('maxsize'));
         // Map basic search field to advanced search when in advanced mode
         if ($request->has('search') && $searchType === 'advanced') {
             $searchVars['searchadvr'] = (string) $request->input('search');
@@ -201,7 +199,9 @@ class SearchController extends BasePageController
                 -1,
                 $this->userdata->categoryexclusions ?? [],
                 'advanced',
-                $this->resolveCategoryIdsFromRequest($request)
+                $this->resolveCategoryIdsFromRequest($request),
+                $minSizeBytes,
+                $maxSizeBytes
             );
 
             $results = $this->paginate($rslt ?? [], $rslt[0]->_totalrows ?? 0, config('nntmux.items_per_page'), $page, $request->url(), $request->query());
@@ -232,6 +232,18 @@ class SearchController extends BasePageController
         ]);
 
         return view('search.index', $this->viewData);
+    }
+
+    /**
+     * Convert a megabyte form value to bytes; blank, non-numeric or non-positive means no bound.
+     */
+    private function megabytesToBytes(mixed $megabytes): int
+    {
+        if (! is_scalar($megabytes) || ! is_numeric($megabytes) || (float) $megabytes <= 0) {
+            return 0;
+        }
+
+        return (int) round((float) $megabytes * 1048576);
     }
 
     /**
