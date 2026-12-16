@@ -819,6 +819,9 @@ return [
     // post-insert file-number SELECT is skipped (BinaryHandler, it14). false
     // restores the post-insert SELECT.
     'binaries_insert_returning' => filter_var(env('NNTMUX_BINARIES_INSERT_RETURNING', true), FILTER_VALIDATE_BOOL),
+    // free_run it8: binaries id lookups as one (collections_id, col) row IN per
+    // 500 values instead of a UNION ALL of per-collection SELECTs. false rolls back.
+    'binaries_lookup_row_in' => filter_var(env('NNTMUX_BINARIES_LOOKUP_ROW_IN', true), FILTER_VALIDATE_BOOL),
     // Ids per wait-free recount transaction: bounds how long parts inserts of
     // other chunks can wait on the rows it holds.
     'ingest_recount_batch_size' => filter_var(env('NNTMUX_BINARIES_RECOUNT_BATCH_SIZE'), FILTER_VALIDATE_INT, ['options' => ['default' => 200, 'min_range' => 1, 'max_range' => 500]]),
