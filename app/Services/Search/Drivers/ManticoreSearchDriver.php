@@ -709,6 +709,11 @@ class ManticoreSearchDriver implements SearchDriverInterface
                 $token = rtrim($token, '*');
             }
 
+            // '?' is a one-character wildcard when infixes are enabled, so "Are?"
+            // would demand a fifth letter; escaping it still yields no match.
+            // Drop it so titles ending in a question mark are found.
+            $token = str_replace('?', '', $token);
+
             // Escape non-operator special characters within the word
             $token = str_replace($escapeFrom, $escapeTo, $token);
 

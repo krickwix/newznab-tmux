@@ -30,6 +30,22 @@ class ManticoreSearchQueryTest extends TestCase
     }
 
     #[Test]
+    #[DataProvider('questionMarkQueriesProvider')]
+    public function it_drops_question_marks_that_manticore_reads_as_wildcards(string $input, string $expected): void
+    {
+        $this->assertSame($expected, ManticoreSearchDriver::prepareUserSearchQuery($input));
+    }
+
+    public static function questionMarkQueriesProvider(): array
+    {
+        return [
+            'trailing question mark' => ['Who Do You Think You Are?', 'Who Do You Think You Are'],
+            'lone question mark' => ['what ?', 'what'],
+            'question mark in phrase kept' => ['"are you there?"', '"are you there?"'],
+        ];
+    }
+
+    #[Test]
     #[DataProvider('phraseQueriesProvider')]
     public function it_preserves_phrase_search(string $input, string $expected): void
     {
