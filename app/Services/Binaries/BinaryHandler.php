@@ -728,6 +728,10 @@ final class BinaryHandler
         string $valuePlaceholder,
         array $valuesByCollection
     ): array {
+        if (DB::getDriverName() !== 'sqlite' && (bool) config('nntmux.binaries_lookup_row_in', true)) {
+            return $this->selectBinariesByRowIn($columns, $column, $valuePlaceholder, $valuesByCollection);
+        }
+
         $statements = [];
         $branches = [];
         $bindings = [];
@@ -759,6 +763,63 @@ final class BinaryHandler
         $results = [];
         foreach ($statements as [$statementBranches, $statementBindings]) {
             foreach (DB::select(implode(' UNION ALL ', $statementBranches), $statementBindings) as $row) {
+                $results[] = $row;
+            }
+        }
+
+        return $results;
+    }
+
+    /**
+     * The same lookup as one `(collections_id, {$column}) IN ((?, ?), ...)`
+     * predicate per MAX_SQL_ROWS_PER_STATEMENT pairs, on the
+     * (collections_id, {$column}) index named below.
+     *
+     * A UNION ALL statement is planned branch by branch, and a header chunk
+     * touches about one collection per value: at 500 values that is ~500
+     * SELECTs to parse and optimise. Measured on production MariaDB
+     * (free_run it8, 2026-12-16): 113-145 ms per 500-value hash lookup as
+     * UNION ALL, 13-16 ms as a row IN; 78-84 ms vs 8-9 ms by file number.
+     * Same rows, same plain non-locking read. The index is forced because
+     * without the hint the optimiser picked ux_collection_id_filenumber for
+     * the hash lookup, a range on collections_id alone that reads every
+     * binary of each collection.
+     *
+     * NNTMUX_BINARIES_LOOKUP_ROW_IN=false restores the UNION ALL statement.
+     *
+     * @param  array<int, list<int|string>>  $valuesByCollection
+     * @return list<object>
+     */
+    private function selectBinariesByRowIn(
+        string $columns,
+        string $column,
+        string $valuePlaceholder,
+        array $valuesByCollection
+    ): array {
+        $index = match ($column) {
+            'binaryhash' => 'ix_binaries_collection_hash',
+            'filenumber' => 'ux_collection_id_filenumber',
+            default => throw new \InvalidArgumentException("No (collections_id, {$column}) index"),
+        };
+
+        $pairs = [];
+        foreach ($valuesByCollection as $collectionId => $values) {
+            foreach (array_values(array_unique($values)) as $value) {
+                $pairs[] = [$collectionId, $value];
+            }
+        }
+
+        $results = [];
+        foreach (array_chunk($pairs, self::MAX_SQL_ROWS_PER_STATEMENT) as $chunk) {
+            $bindings = [];
+            foreach ($chunk as [$collectionId, $value]) {
+                array_push($bindings, $collectionId, $value);
+            }
+            $tuples = implode(',', array_fill(0, \count($chunk), "(?, {$valuePlaceholder})"));
+            foreach (DB::select(
+                "SELECT {$columns} FROM binaries FORCE INDEX ({$index}) WHERE (collections_id, {$column}) IN ({$tuples})",
+                $bindings,
+            ) as $row) {
                 $results[] = $row;
             }
         }
