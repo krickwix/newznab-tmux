@@ -185,7 +185,8 @@ class MyShowsController extends BasePageController
         $offset = ($page - 1) * config('nntmux.items_per_page');
         $ordering = $this->releaseBrowseService->getBrowseOrdering();
         $orderby = $request->has('ob') && \in_array($request->input('ob'), $ordering, true) ? $request->input('ob') : '';
-        $browseCount = $shows ? $shows->count() : 0;
+        // Paginate over the releases of the followed shows, not over the shows themselves.
+        $browseCount = $shows ? $this->releaseBrowseService->getShowsCount($shows, -1, (array) $this->userdata->categoryexclusions) : 0;
 
         $rslt = $this->releaseBrowseService->getShowsRange($shows ?? [], $offset, config('nntmux.items_per_page'), $orderby, -1, (array) $this->userdata->categoryexclusions);
         $results = $this->paginate($rslt ?? [], $browseCount, config('nntmux.items_per_page'), $page, $request->url(), $request->query());

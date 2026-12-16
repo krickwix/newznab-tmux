@@ -10,6 +10,7 @@ use App\Models\MovieInfo;
 use App\Services\Releases\ReleaseBrowseService;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 
 /**
  * Service class for movie browsing operations (frontend).
@@ -63,32 +64,7 @@ class MovieBrowseService
 
         $whereAge = $maxAge > 0 ? 'AND r.postdate > NOW() - INTERVAL '.$maxAge.' DAY ' : '';
 
-        $skipBrowseLikeFields = [];
-        $indexImdbClause = '';
-        if (Search::isAvailable()) {
-            $fieldTerms = [];
-            foreach (['title', 'director', 'actors', 'genre'] as $field) {
-                if (request()->has($field)) {
-                    $value = request()->input($field);
-                    if (is_array($value)) {
-                        continue;
-                    }
-                    $value = stripslashes((string) $value);
-                    if ($value !== '') {
-                        $fieldTerms[$field] = $value;
-                    }
-                }
-            }
-            if ($fieldTerms !== []) {
-                $found = Search::searchMoviesByFields($fieldTerms, 8000);
-                if ($found['imdbids'] === []) {
-                    return collect();
-                }
-                $quoted = array_map(static fn (string $id): string => escapeString($id), $found['imdbids']);
-                $indexImdbClause = ' AND m.imdbid IN ('.implode(',', $quoted).') ';
-                $skipBrowseLikeFields = ['title', 'director', 'actors', 'genre'];
-            }
-        }
+        [$indexImdbClause, $skipBrowseLikeFields] = $this->resolveIndexedFieldFilter();
 
         $browseBy = $this->getBrowseBy($skipBrowseLikeFields);
 
@@ -211,6 +187,70 @@ class MovieBrowseService
     }
 
     /**
+     * Fields that can be matched through the movies search index.
+     *
+     * @var list<string>
+     */
+    protected const array INDEXED_TEXT_FIELDS = ['title', 'director', 'actors', 'genre'];
+
+    /**
+     * Resolve the title/director/actors/genre request filters through the movies search index.
+     *
+     * Returns the SQL clause restricting movieinfo to the indexed hits and the request
+     * fields that clause already covers, so getBrowseBy() does not apply them again.
+     * When the index is unavailable, returns no hits (empty or stale movies_rt) or
+     * throws, the clause is empty and no field is skipped: getBrowseBy() then applies
+     * its DB LIKE filters on movieinfo instead of the page returning nothing.
+     *
+     * @return array{0: string, 1: list<string>}
+     */
+    protected function resolveIndexedFieldFilter(): array
+    {
+        $fieldTerms = [];
+        foreach (self::INDEXED_TEXT_FIELDS as $field) {
+            $value = request()->input($field);
+            if (! is_string($value) && ! is_numeric($value)) {
+                continue;
+            }
+            $value = trim(stripslashes((string) $value));
+            if ($value !== '') {
+                $fieldTerms[$field] = $value;
+            }
+        }
+
+        if ($fieldTerms === []) {
+            return ['', []];
+        }
+
+        try {
+            if (! Search::isAvailable()) {
+                return ['', []];
+            }
+            $found = Search::searchMoviesByFields($fieldTerms, 8000);
+        } catch (\Throwable $e) {
+            Log::warning('MovieBrowseService: movie index search failed, using DB LIKE filters', [
+                'fields' => array_keys($fieldTerms),
+                'error' => $e->getMessage(),
+            ]);
+
+            return ['', []];
+        }
+
+        $imdbids = array_values(array_filter(
+            array_map(static fn (mixed $id): string => trim((string) $id), $found['imdbids'] ?? []),
+            static fn (string $id): bool => $id !== ''
+        ));
+
+        if ($imdbids === []) {
+            return ['', []];
+        }
+
+        $quoted = array_map(static fn (string $id): string => escapeString($id), $imdbids);
+
+        return [' AND m.imdbid IN ('.implode(',', $quoted).') ', self::INDEXED_TEXT_FIELDS];
+    }
+
+    /**
      * Get all releases for a single movie by IMDB ID.
      *
      * @param  array<string, mixed>  $excludedCats
@@ -284,7 +324,14 @@ class MovieBrowseService
                     continue;
                 }
                 if ($bb === 'rating') {
-                    $bbv .= '.';
+                    // The form offers "N+" (minimum rating). movieinfo.rating is a string
+                    // column holding mostly whole numbers ('7', '10', '6.67'), so compare
+                    // numerically instead of the old LIKE '%N.%' that missed '7' and '8'.
+                    if (preg_match('/^(10|[1-9])(\.\d+)?$/', $bbv)) {
+                        $browseBy .= " AND m.rating != '' AND CAST(m.rating AS DECIMAL(4,2)) >= ".(float) $bbv;
+                    }
+
+                    continue;
                 }
                 if ($bb === 'imdb') {
                     $browseBy .= ' AND m.imdbid = '.escapeString($bbv);

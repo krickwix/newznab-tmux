@@ -575,13 +575,17 @@ class ReleaseBrowseService
         $sql = '(1=2 ';
         foreach ($userQuery as $query) {
             $sql .= sprintf('OR (r.%s = %d', $type, $query->$type);
-            if (! empty($query->categories)) {
-                $catsArr = explode('|', $query->categories);
-                if (\count($catsArr) > 1) {
-                    $sql .= sprintf(' AND r.categories_id IN (%s)', implode(',', $catsArr));
-                } else {
-                    $sql .= sprintf(' AND r.categories_id = %d', $catsArr[0]);
-                }
+            // categories is a '|'-joined list of category ids; "no restriction" is
+            // stored as the literal string 'NULL' (UserSerie/UserMovie::add*), which
+            // used to become `categories_id = 0` and hide every release of the show.
+            $catsArr = array_values(array_filter(
+                array_map('intval', explode('|', (string) ($query->categories ?? ''))),
+                static fn (int $catId): bool => $catId > 0
+            ));
+            if (\count($catsArr) > 1) {
+                $sql .= sprintf(' AND r.categories_id IN (%s)', implode(',', $catsArr));
+            } elseif (\count($catsArr) === 1) {
+                $sql .= sprintf(' AND r.categories_id = %d', $catsArr[0]);
             }
             $sql .= ') ';
         }

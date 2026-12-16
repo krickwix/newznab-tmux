@@ -709,6 +709,11 @@ class ManticoreSearchDriver implements SearchDriverInterface
                 $token = rtrim($token, '*');
             }
 
+            // '?' is a one-character wildcard when infixes are enabled, so "Are?"
+            // would demand a fifth letter; escaping it still yields no match.
+            // Drop it so titles ending in a question mark are found.
+            $token = str_replace('?', '', $token);
+
             // Escape non-operator special characters within the word
             $token = str_replace($escapeFrom, $escapeTo, $token);
 
@@ -1626,6 +1631,14 @@ class ManticoreSearchDriver implements SearchDriverInterface
                 return [];
             }
 
+            // The user is still typing: match the last word as a prefix (min_infix_len=2
+            // allows it); a lone trailing character cannot be a prefix, so drop it.
+            if (preg_match('/[\p{L}\p{N}]{2,}$/u', $escapedQuery) === 1) {
+                $escapedQuery .= '*';
+            } elseif (preg_match('/\s[\p{L}\p{N}]$/u', $escapedQuery) === 1) {
+                $escapedQuery = rtrim(mb_substr($escapedQuery, 0, -1));
+            }
+
             // Use relaxed search on searchname field
             $searchExpr = '@@relaxed @searchname '.$escapedQuery;
 
@@ -1765,39 +1778,61 @@ class ManticoreSearchDriver implements SearchDriverInterface
         }
 
         $suggestions = [];
+        $nativeFailed = false;
 
         try {
-            // Try native CALL SUGGEST first
-            $result = $this->manticoreSearch->suggest([
-                'table' => $index,
-                'body' => [
-                    'query' => $query,
-                    'options' => [
-                        'limit' => 5,
-                        'max_edits' => $suggestConfig['max_edits'] ?? 4,
-                    ],
-                ],
-            ]);
+            // CALL SUGGEST corrects one word, so correct each word on its own and
+            // return the whole corrected query (the callers compare it to the query).
+            $tokens = preg_split('/\s+/', $query) ?: [];
+            $corrected = [];
+            $changed = false;
+            $distance = 0;
+            $docs = PHP_INT_MAX;
+            foreach (array_slice($tokens, 0, 6) as $token) {
+                if (mb_strlen($token) < 3 || preg_match('/^\p{L}+$/u', $token) !== 1) {
+                    $corrected[] = $token;
 
-            if (! empty($result) && is_array($result)) {
-                foreach ($result as $item) {
-                    if (isset($item['suggest']) && $item['suggest'] !== $query) {
-                        $suggestions[] = [
-                            'suggest' => $item['suggest'],
-                            'distance' => $item['distance'] ?? 0,
-                            'docs' => $item['docs'] ?? 0,
-                        ];
-                    }
+                    continue;
                 }
+                $result = $this->manticoreSearch->suggest([
+                    'table' => $index,
+                    'body' => [
+                        'query' => $token,
+                        'options' => [
+                            'limit' => 5,
+                            'max_edits' => $suggestConfig['max_edits'] ?? 4,
+                        ],
+                    ],
+                ]);
+                $best = self::bestSpellingCandidate($token, self::normalizeNativeSuggestions($result));
+                if ($best === null) {
+                    $corrected[] = $token;
+
+                    continue;
+                }
+                $corrected[] = $best['suggest'];
+                $changed = true;
+                $distance += $best['distance'];
+                $docs = min($docs, $best['docs']);
+            }
+
+            if ($changed && count($tokens) <= 6) {
+                $suggestions[] = [
+                    'suggest' => implode(' ', $corrected),
+                    'distance' => $distance,
+                    'docs' => $docs === PHP_INT_MAX ? 0 : $docs,
+                ];
             }
         } catch (\Throwable $e) {
+            $nativeFailed = true;
             if (config('app.debug')) {
                 Log::debug('ManticoreSearch native suggest failed: '.$e->getMessage());
             }
         }
 
-        // If native suggest didn't return results, try a fuzzy search fallback
-        if (empty($suggestions)) {
+        // Only fall back when native suggest failed: an empty native answer means every
+        // word is spelled as indexed (or is a token such as 1080p that is not corrected).
+        if ($nativeFailed) {
             $suggestions = $this->suggestFallback($query, $index);
         }
 
@@ -1806,6 +1841,66 @@ class ManticoreSearchDriver implements SearchDriverInterface
         }
 
         return $suggestions;
+    }
+
+    /**
+     * Normalize a CALL SUGGEST response. The PHP client returns a map keyed by the
+     * suggested word ({"detroit": {"distance": 2, "docs": 2}}); a list of rows with a
+     * "suggest" key is accepted too.
+     *
+     * @return list<array{suggest: string, distance: int, docs: int}>
+     */
+    public static function normalizeNativeSuggestions(mixed $result): array
+    {
+        if (! is_array($result)) {
+            return [];
+        }
+
+        $rows = [];
+        foreach ($result as $key => $item) {
+            if (! is_array($item)) {
+                continue;
+            }
+            // PHP turns numeric word keys ("1980") into ints.
+            $word = $item['suggest'] ?? $key;
+            if (! is_scalar($word) || (string) $word === '') {
+                continue;
+            }
+            $rows[] = [
+                'suggest' => (string) $word,
+                'distance' => (int) ($item['distance'] ?? 0),
+                'docs' => (int) ($item['docs'] ?? 0),
+            ];
+        }
+
+        return $rows;
+    }
+
+    /**
+     * Pick the correction for one word: none when the word itself is indexed,
+     * otherwise the closest candidate (then the most frequent) within two edits.
+     *
+     * @param  list<array{suggest: string, distance: int, docs: int}>  $candidates
+     * @return array{suggest: string, distance: int, docs: int}|null
+     */
+    public static function bestSpellingCandidate(string $word, array $candidates): ?array
+    {
+        $best = null;
+        foreach ($candidates as $candidate) {
+            if ($candidate['distance'] === 0 || mb_strtolower($candidate['suggest']) === mb_strtolower($word)) {
+                return null;
+            }
+            if ($candidate['distance'] > 2) {
+                continue;
+            }
+            if ($best === null
+                || $candidate['distance'] < $best['distance']
+                || ($candidate['distance'] === $best['distance'] && $candidate['docs'] > $best['docs'])) {
+                $best = $candidate;
+            }
+        }
+
+        return $best;
     }
 
     /**

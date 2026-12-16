@@ -6,6 +6,7 @@ namespace App\Services;
 
 use App\Models\AnidbInfo;
 use App\Models\AnidbTitle;
+use App\Support\SearchIndexSync;
 use GuzzleHttp\Client;
 use GuzzleHttp\Exception\ClientException;
 use GuzzleHttp\Exception\GuzzleException;
@@ -620,6 +621,9 @@ class PopulateAniListService
         if (isset($anilistData['title']['native']) && ! empty($anilistData['title']['native'])) {
             $this->insertAniListTitle($anidbid, 'main', 'ja', $anilistData['title']['native']);
         }
+
+        // updateOrInsert()/insertOrIgnore() fire no model events: index explicitly.
+        SearchIndexSync::animeTitles($anidbid);
 
         // Download cover image if available
         if (! empty($picture) && isset($anilistData['coverImage']['large'])) {

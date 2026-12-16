@@ -13,6 +13,7 @@ use App\Models\Release;
 use App\Models\Settings;
 use App\Services\IGDB\Exceptions\IgdbHttpException;
 use App\Support\MetadataSearchLookup;
+use App\Support\SearchIndexSync;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -159,13 +160,12 @@ class ConsoleService
                 stripslashes((string) ($_REQUEST['title'] ?? '')).' '
                 .stripslashes((string) ($_REQUEST['platform'] ?? ''))
             );
-            if ($q === '') {
-                $consoleIdsFromSearch = [];
-            } else {
-                $consoleIdsFromSearch = Search::searchSecondary(SecondarySearchIndex::Console, $q, 5000)['id'];
-            }
+            $consoleIdsFromSearch = $q === '' ? [] : Search::searchSecondary(SecondarySearchIndex::Console, $q, 5000)['id'];
             if ($consoleIdsFromSearch === []) {
-                return collect();
+                // The index has no hit (empty, stale or too strict a match):
+                // fall back to the SQL LIKE filters on consoleinfo.
+                $useIndexForTitlePlatform = false;
+                $consoleIdsFromSearch = null;
             }
         }
 
@@ -400,6 +400,8 @@ class ConsoleService
                 'genres_id' => $genresId,
                 'review' => $review,
             ]);
+
+        SearchIndexSync::secondary(SecondarySearchIndex::Console, $id);
     }
 
     // ========================================
@@ -700,6 +702,9 @@ class ConsoleService
             if ($con['cover'] === 1) {
                 $con['cover'] = $this->imageService->saveImage((string) $consoleId, $con['coverurl'], $this->imgSavePath, 250, 250);
             }
+
+            // insertGetId() fires no model events: index explicitly.
+            SearchIndexSync::secondary(SecondarySearchIndex::Console, (int) $consoleId);
         } else {
             $consoleId = $check['id'];
 

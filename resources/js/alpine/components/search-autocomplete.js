@@ -135,12 +135,23 @@ Alpine.data('sortDropdown', () => ({
         function renderDropdown(items, query) {
             currentIndex = -1;
             var escapeRegex = function(str) { return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); };
+            // Suggestions are release names posted to Usenet: escape before building HTML.
+            var escapeHtml = function(str) {
+                return String(str).replace(/[&<>"']/g, function(c) {
+                    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+                });
+            };
             var regex = new RegExp('(' + escapeRegex(query) + ')', 'gi');
             var limit = maxItems || 10;
             var sizeClass = itemClass === 'header-autocomplete-item' ? 'px-3 py-2 text-sm' : 'px-4 py-2';
             var iconSize = itemClass === 'header-autocomplete-item' ? 'text-xs' : '';
             dropdown.innerHTML = items.slice(0, limit).map(function(item, i) {
-                var hl = item.replace(regex, '<mark class="bg-yellow-200 dark:bg-yellow-700 px-0.5 rounded">$1</mark>');
+                // split() with a capturing group puts the matches at odd indexes.
+                var hl = String(item).split(regex).map(function(part, j) {
+                    return j % 2 === 1
+                        ? '<mark class="bg-yellow-200 dark:bg-yellow-700 px-0.5 rounded">' + escapeHtml(part) + '</mark>'
+                        : escapeHtml(part);
+                }).join('');
                 return '<div class="' + itemClass + ' ' + sizeClass + ' cursor-pointer hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-900 dark:text-gray-100" data-index="' + i + '"><i class="fas fa-search text-gray-400 mr-2 ' + iconSize + '"></i>' + hl + '</div>';
             }).join('');
             dropdown.querySelectorAll('.' + itemClass).forEach(function(el, i) {

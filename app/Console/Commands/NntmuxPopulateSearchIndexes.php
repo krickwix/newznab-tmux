@@ -552,10 +552,11 @@ class NntmuxPopulateSearchIndexes extends Command
 
         $processedCount = 0;
         $errorCount = 0;
+        $bulkErrors = 0;
         $batchData = [];
 
         try {
-            $query->chunk($chunkSize, function ($items) use ($indexName, $transformer, $bar, &$processedCount, &$errorCount, $batchSize, &$batchData) {
+            $query->chunk($chunkSize, function ($items) use ($indexName, $transformer, $bar, &$processedCount, &$errorCount, &$bulkErrors, $batchSize, &$batchData) {
                 foreach ($items as $item) {
                     try {
                         $batchData[] = $transformer($item);
@@ -563,7 +564,7 @@ class NntmuxPopulateSearchIndexes extends Command
 
                         // Process in optimized batch sizes
                         if (count($batchData) >= $batchSize) {
-                            $this->processBatch($indexName, $batchData); // @phpstan-ignore argument.type
+                            $bulkErrors += $this->processBatch($indexName, $batchData); // @phpstan-ignore argument.type
                             $batchData = [];
                         }
                     } catch (Exception $e) {
@@ -578,11 +579,17 @@ class NntmuxPopulateSearchIndexes extends Command
 
             // Process remaining items
             if (! empty($batchData)) {
-                $this->processBatch($indexName, $batchData); // @phpstan-ignore argument.type
+                $bulkErrors += $this->processBatch($indexName, $batchData); // @phpstan-ignore argument.type
             }
 
             $bar->finish();
             $this->newLine();
+
+            if ($bulkErrors > 0) {
+                $this->error("{$bulkErrors} documents were not written to '{$indexName}' (search engine rejected the batch; see laravel.log).");
+
+                return Command::FAILURE;
+            }
 
             if ($errorCount > 0) {
                 $this->warn("Completed with {$errorCount} errors out of {$processedCount} processed items.");
@@ -627,10 +634,11 @@ class NntmuxPopulateSearchIndexes extends Command
 
         $processedCount = 0;
         $errorCount = 0;
+        $bulkErrors = 0;
         $batchData = [];
 
         try {
-            $query->chunk($chunkSize, function ($items) use ($transformer, $bar, &$processedCount, &$errorCount, $batchSize, &$batchData) {
+            $query->chunk($chunkSize, function ($items) use ($transformer, $bar, &$processedCount, &$errorCount, &$bulkErrors, $batchSize, &$batchData) {
                 foreach ($items as $item) {
                     try {
                         $batchData[] = $transformer($item);
@@ -638,7 +646,7 @@ class NntmuxPopulateSearchIndexes extends Command
 
                         // Process in optimized batch sizes
                         if (count($batchData) >= $batchSize) {
-                            $this->processMoviesBatch($batchData); // @phpstan-ignore argument.type
+                            $bulkErrors += $this->processMoviesBatch($batchData); // @phpstan-ignore argument.type
                             $batchData = [];
                         }
                     } catch (Exception $e) {
@@ -653,11 +661,17 @@ class NntmuxPopulateSearchIndexes extends Command
 
             // Process remaining items
             if (! empty($batchData)) {
-                $this->processMoviesBatch($batchData); // @phpstan-ignore argument.type
+                $bulkErrors += $this->processMoviesBatch($batchData); // @phpstan-ignore argument.type
             }
 
             $bar->finish();
             $this->newLine();
+
+            if ($bulkErrors > 0) {
+                $this->error("{$bulkErrors} documents were not written to '{$indexName}' (search engine rejected the batch; see laravel.log).");
+
+                return Command::FAILURE;
+            }
 
             if ($errorCount > 0) {
                 $this->warn("Completed with {$errorCount} errors out of {$processedCount} processed items.");
@@ -702,10 +716,11 @@ class NntmuxPopulateSearchIndexes extends Command
 
         $processedCount = 0;
         $errorCount = 0;
+        $bulkErrors = 0;
         $batchData = [];
 
         try {
-            $query->chunk($chunkSize, function ($items) use ($transformer, $bar, &$processedCount, &$errorCount, $batchSize, &$batchData) {
+            $query->chunk($chunkSize, function ($items) use ($transformer, $bar, &$processedCount, &$errorCount, &$bulkErrors, $batchSize, &$batchData) {
                 foreach ($items as $item) {
                     try {
                         $batchData[] = $transformer($item);
@@ -713,7 +728,7 @@ class NntmuxPopulateSearchIndexes extends Command
 
                         // Process in optimized batch sizes
                         if (count($batchData) >= $batchSize) {
-                            $this->processTvShowsBatch($batchData); // @phpstan-ignore argument.type
+                            $bulkErrors += $this->processTvShowsBatch($batchData); // @phpstan-ignore argument.type
                             $batchData = [];
                         }
                     } catch (Exception $e) {
@@ -728,11 +743,17 @@ class NntmuxPopulateSearchIndexes extends Command
 
             // Process remaining items
             if (! empty($batchData)) {
-                $this->processTvShowsBatch($batchData); // @phpstan-ignore argument.type
+                $bulkErrors += $this->processTvShowsBatch($batchData); // @phpstan-ignore argument.type
             }
 
             $bar->finish();
             $this->newLine();
+
+            if ($bulkErrors > 0) {
+                $this->error("{$bulkErrors} documents were not written to '{$indexName}' (search engine rejected the batch; see laravel.log).");
+
+                return Command::FAILURE;
+            }
 
             if ($errorCount > 0) {
                 $this->warn("Completed with {$errorCount} errors out of {$processedCount} processed items.");
@@ -1135,7 +1156,7 @@ class NntmuxPopulateSearchIndexes extends Command
      *
      * @param  array<string, mixed>  $data
      */
-    private function processBatch(string $indexName, array $data): void
+    private function processBatch(string $indexName, array $data): int
     {
         $retries = 3;
         $attempt = 0;
@@ -1143,26 +1164,19 @@ class NntmuxPopulateSearchIndexes extends Command
         while ($attempt < $retries) {
             try {
                 // Use the correct bulk insert method based on index name
-                if ($indexName === 'releases_rt') {
-                    Search::bulkInsertReleases($data);
-                } elseif ($indexName === 'predb_rt') {
-                    Search::bulkInsertPredb($data);
-                } elseif ($indexName === 'music_rt') {
-                    Search::bulkInsertSecondary(SecondarySearchIndex::Music, $data);
-                } elseif ($indexName === 'books_rt') {
-                    Search::bulkInsertSecondary(SecondarySearchIndex::Books, $data);
-                } elseif ($indexName === 'games_rt') {
-                    Search::bulkInsertSecondary(SecondarySearchIndex::Games, $data);
-                } elseif ($indexName === 'console_rt') {
-                    Search::bulkInsertSecondary(SecondarySearchIndex::Console, $data);
-                } elseif ($indexName === 'steam_rt') {
-                    Search::bulkInsertSecondary(SecondarySearchIndex::Steam, $data);
-                } elseif ($indexName === 'anime_rt') {
-                    Search::bulkInsertSecondary(SecondarySearchIndex::Anime, $data);
-                } else {
-                    throw new Exception("Unknown index: {$indexName}");
-                }
-                break;
+                $result = match ($indexName) {
+                    'releases_rt' => Search::bulkInsertReleases($data),
+                    'predb_rt' => Search::bulkInsertPredb($data),
+                    'music_rt' => Search::bulkInsertSecondary(SecondarySearchIndex::Music, $data),
+                    'books_rt' => Search::bulkInsertSecondary(SecondarySearchIndex::Books, $data),
+                    'games_rt' => Search::bulkInsertSecondary(SecondarySearchIndex::Games, $data),
+                    'console_rt' => Search::bulkInsertSecondary(SecondarySearchIndex::Console, $data),
+                    'steam_rt' => Search::bulkInsertSecondary(SecondarySearchIndex::Steam, $data),
+                    'anime_rt' => Search::bulkInsertSecondary(SecondarySearchIndex::Anime, $data),
+                    default => throw new Exception("Unknown index: {$indexName}"),
+                };
+
+                return (int) ($result['errors'] ?? 0);
             } catch (Exception $e) {
                 $attempt++;
                 if ($attempt >= $retries) {
@@ -1171,6 +1185,8 @@ class NntmuxPopulateSearchIndexes extends Command
                 usleep(100000); // 100ms delay before retry
             }
         }
+
+        return 0;
     }
 
     /**
@@ -1178,15 +1194,16 @@ class NntmuxPopulateSearchIndexes extends Command
      *
      * @param  array<string, mixed>  $data
      */
-    private function processMoviesBatch(array $data): void
+    private function processMoviesBatch(array $data): int
     {
         $retries = 3;
         $attempt = 0;
 
         while ($attempt < $retries) {
             try {
-                Search::bulkInsertMovies($data);
-                break;
+                $result = Search::bulkInsertMovies($data);
+
+                return (int) ($result['errors'] ?? 0);
             } catch (Exception $e) {
                 $attempt++;
                 if ($attempt >= $retries) {
@@ -1195,6 +1212,8 @@ class NntmuxPopulateSearchIndexes extends Command
                 usleep(100000); // 100ms delay before retry
             }
         }
+
+        return 0;
     }
 
     /**
@@ -1202,15 +1221,16 @@ class NntmuxPopulateSearchIndexes extends Command
      *
      * @param  array<string, mixed>  $data
      */
-    private function processTvShowsBatch(array $data): void
+    private function processTvShowsBatch(array $data): int
     {
         $retries = 3;
         $attempt = 0;
 
         while ($attempt < $retries) {
             try {
-                Search::bulkInsertTvShows($data);
-                break;
+                $result = Search::bulkInsertTvShows($data);
+
+                return (int) ($result['errors'] ?? 0);
             } catch (Exception $e) {
                 $attempt++;
                 if ($attempt >= $retries) {
@@ -1219,6 +1239,8 @@ class NntmuxPopulateSearchIndexes extends Command
                 usleep(100000); // 100ms delay before retry
             }
         }
+
+        return 0;
     }
 
     /**

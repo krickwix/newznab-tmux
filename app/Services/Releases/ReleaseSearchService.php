@@ -60,7 +60,8 @@ class ReleaseSearchService
         array $excludedCats = [],
         string $type = 'basic',
         array $cat = [-1],
-        int $minSize = 0
+        int $minSize = 0,
+        int $maxSize = 0
     ): mixed {
         if (config('app.debug')) {
             Log::debug('ReleaseSearchService::search called', [
@@ -86,19 +87,22 @@ class ReleaseSearchService
 
         $orderBy = $this->getBrowseOrder($orderBy === '' ? 'posted_desc' : $orderBy);
 
-        if (Search::isAvailable()) {
-            $groupId = null;
-            if ((int) $groupName !== -1) {
-                $resolved = UsenetGroup::getIDByName((string) $groupName);
-                if ($resolved) {
-                    $groupId = (int) $resolved;
-                }
-            }
+        // A group the user named but that does not exist must match nothing,
+        // not silently drop the filter and return every release.
+        $groupId = $this->resolveSearchGroupId($groupName);
+        if ($groupId === false) {
+            return collect();
+        }
 
+        if (Search::isAvailable()) {
             [$sizeMinFromRange, $sizeMaxFromRange] = $this->resolveSizeRangeBounds($sizeFrom, $sizeTo);
             $minSizeCriteria = max((int) $minSize, $sizeMinFromRange);
-            $maxSizeCriteria = $sizeMaxFromRange;
+            $maxSizeCriteria = $this->combineMaxSize($sizeMaxFromRange, $maxSize);
             [$minDateCriteria, $maxDateCriteria] = $this->resolvePostdateBounds($daysNew, $daysOld);
+            $indexSortField = $this->browseOrderToIndexSortField((string) $orderBy[0]);
+            // The index cannot sort on the searchname text field: fetch a capped
+            // candidate pool in index order, then let MySQL sort it by name.
+            $sortInSql = $indexSortField === null;
 
             $criteria = [
                 'phrases' => $searchFields,
@@ -111,31 +115,49 @@ class ReleaseSearchService
                 'max_date' => $maxDateCriteria,
                 'groups_id' => $groupId,
                 'password_allow_rar' => $this->passwordAllowRar(),
-                'sort_field' => $this->browseOrderToIndexSortField((string) $orderBy[0]),
-                'sort_dir' => $orderBy[1] ?? 'desc',
+                'sort_field' => $indexSortField ?? 'postdate_ts',
+                'sort_dir' => $sortInSql ? 'desc' : ($orderBy[1] ?? 'desc'),
                 'try_fuzzy' => true,
             ];
 
-            $filtered = Search::searchReleasesFiltered($criteria, $limit, $offset);
+            $filtered = $sortInSql
+                ? Search::searchReleasesFiltered($criteria, self::SEARCH_INDEX_MAX_CANDIDATES, 0)
+                : Search::searchReleasesFiltered($criteria, $limit, $offset);
 
             if ($filtered['ids'] !== []) {
                 $ids = array_map(static fn (int|string $id): int => (int) $id, $filtered['ids']);
                 $idList = implode(',', $ids);
                 $baseSql = $this->buildSearchBaseSql(sprintf('WHERE r.id IN (%s)', $idList));
-                $sql = sprintf('SELECT * FROM (%s) r ORDER BY FIELD(r.id, %s)', $baseSql, $idList);
+                if ($sortInSql) {
+                    $sql = sprintf(
+                        'SELECT * FROM (%s) r ORDER BY r.%s %s, r.id %s LIMIT %d OFFSET %d',
+                        $baseSql,
+                        $orderBy[0], // @phpstan-ignore offsetAccess.notFound
+                        $orderBy[1], // @phpstan-ignore offsetAccess.notFound
+                        $orderBy[1], // @phpstan-ignore offsetAccess.notFound
+                        $limit,
+                        $offset
+                    );
+                    // Only the candidate pool can be paged when MySQL does the sorting.
+                    $total = min((int) $filtered['total'], count($ids));
+                } else {
+                    $sql = sprintf('SELECT * FROM (%s) r ORDER BY FIELD(r.id, %s)', $baseSql, $idList);
+                    $total = (int) $filtered['total'];
+                }
+
+                // The cache key only covers the page's IDs, and different filters can
+                // yield the same first page, so the total is never served from cache.
                 $cacheKey = md5($this->getCacheVersion().$sql);
-                $cachedReleases = Cache::get($cacheKey);
-                if ($cachedReleases !== null) {
-                    return $cachedReleases;
+                $releases = Cache::get($cacheKey);
+                if ($releases === null) {
+                    $releases = Release::fromQuery($sql);
+                    $expiresAt = now()->addMinutes(config('nntmux.cache_expiry_medium'));
+                    Cache::put($cacheKey, $releases, $expiresAt);
                 }
 
-                $releases = Release::fromQuery($sql);
                 if ($releases->isNotEmpty()) {
-                    $releases[0]->_totalrows = (int) $filtered['total'];
+                    $releases[0]->_totalrows = $total;
                 }
-
-                $expiresAt = now()->addMinutes(config('nntmux.cache_expiry_medium'));
-                Cache::put($cacheKey, $releases, $expiresAt);
 
                 return $releases;
             }
@@ -169,7 +191,8 @@ class ReleaseSearchService
             $maxAge,
             $excludedCats,
             $cat,
-            $minSize
+            $minSize,
+            $maxSize
         );
 
         // Build base SQL
@@ -253,7 +276,7 @@ class ReleaseSearchService
                 'max_age_days' => $maxAge,
                 'groups_id' => $groupId,
                 'password_allow_rar' => $this->passwordAllowRar(),
-                'sort_field' => $this->browseOrderToIndexSortField($orderField),
+                'sort_field' => $this->browseOrderToIndexSortField($orderField) ?? 'postdate_ts',
                 'sort_dir' => $orderDir,
                 'try_fuzzy' => true,
             ];
@@ -1715,7 +1738,8 @@ class ReleaseSearchService
         int $maxAge,
         array $excludedCats,
         array $cat,
-        int $minSize
+        int $minSize,
+        int $maxSize = 0
     ): string {
         $conditions = [
             sprintf('r.passwordstatus %s', $this->showPasswords()),
@@ -1727,11 +1751,11 @@ class ReleaseSearchService
             $conditions[] = sprintf('r.postdate > (NOW() - INTERVAL %d DAY)', $maxAge);
         }
 
-        if ((int) $groupName !== -1) {
-            $groupId = UsenetGroup::getIDByName($groupName);
-            if ($groupId) {
-                $conditions[] = sprintf('r.groups_id = %d', $groupId);
-            }
+        $groupId = $this->resolveSearchGroupId($groupName);
+        if ($groupId === false) {
+            $conditions[] = '1=0';
+        } elseif ($groupId !== null) {
+            $conditions[] = sprintf('r.groups_id = %d', $groupId);
         }
 
         // Size conditions
@@ -1742,6 +1766,10 @@ class ReleaseSearchService
 
         if ($minSize > 0) {
             $conditions[] = sprintf('r.size >= %d', $minSize);
+        }
+
+        if ($maxSize > 0) {
+            $conditions[] = sprintf('r.size <= %d', $maxSize);
         }
 
         // Category conditions - only add if not empty
@@ -1821,6 +1849,39 @@ class ReleaseSearchService
     }
 
     /**
+     * Combine a bucket-derived max size with an explicit byte cap (0 = none): the tighter wins.
+     */
+    private function combineMaxSize(int $bucketMax, int $explicitMax): int
+    {
+        if ($bucketMax > 0 && $explicitMax > 0) {
+            return min($bucketMax, $explicitMax);
+        }
+
+        return max($bucketMax, $explicitMax);
+    }
+
+    /**
+     * Resolve the group filter of a web search.
+     *
+     * @return int|false|null null = no group filter; false = named group does not exist
+     */
+    private function resolveSearchGroupId(mixed $groupName): int|false|null
+    {
+        if ($groupName === null || is_array($groupName)) {
+            return null;
+        }
+
+        $name = trim((string) $groupName);
+        if ($name === '' || $name === '-1' || $name === '0') {
+            return null;
+        }
+
+        $resolved = UsenetGroup::getIDByName($name);
+
+        return $resolved ? (int) $resolved : false;
+    }
+
+    /**
      * Resolve day-based age inputs to unix timestamps used by indexed filtering.
      *
      * @return array{0:int,1:int}
@@ -1893,7 +1954,7 @@ class ReleaseSearchService
      * Build base SQL for web search query.
      * Selects only columns needed by search/index.blade.php and browse/index.blade.php views.
      */
-    private function buildSearchBaseSql(string $whereSql): string
+    protected function buildSearchBaseSql(string $whereSql): string
     {
         return sprintf(
             "SELECT r.id, r.searchname, r.guid, r.postdate, r.categories_id, r.size,
@@ -1990,13 +2051,17 @@ class ReleaseSearchService
         return [$orderField, isset($orderArr[1]) && preg_match('/^(asc|desc)$/i', $orderArr[1]) ? $orderArr[1] : 'desc']; // @phpstan-ignore return.type
     }
 
-    private function browseOrderToIndexSortField(string $orderField): string
+    /**
+     * Map a browse order column to a sortable search index attribute.
+     * Returns null for searchname: it is a full-text field the index cannot sort on.
+     */
+    private function browseOrderToIndexSortField(string $orderField): ?string
     {
         return match ($orderField) {
             'postdate' => 'postdate_ts',
             'adddate' => 'adddate_ts',
             'categories_id' => 'categories_id',
-            'searchname' => 'searchname',
+            'searchname' => null,
             'size' => 'size',
             'totalpart' => 'totalpart',
             'grabs' => 'grabs',

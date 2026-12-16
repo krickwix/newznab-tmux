@@ -13,6 +13,7 @@ use App\Models\Release;
 use App\Models\Settings;
 use App\Services\Releases\ReleaseBrowseService;
 use App\Support\MetadataSearchLookup;
+use App\Support\SearchIndexSync;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 
@@ -139,13 +140,12 @@ class MusicService
                 stripslashes((string) ($_REQUEST['artist'] ?? '')).' '
                 .stripslashes((string) ($_REQUEST['title'] ?? ''))
             );
-            if ($q === '') {
-                $musicIdsFromSearch = [];
-            } else {
-                $musicIdsFromSearch = Search::searchSecondary(SecondarySearchIndex::Music, $q, 5000)['id'];
-            }
+            $musicIdsFromSearch = $q === '' ? [] : Search::searchSecondary(SecondarySearchIndex::Music, $q, 5000)['id'];
             if ($musicIdsFromSearch === []) {
-                return collect();
+                // The index has no hit (empty, stale or too strict a match):
+                // fall back to the SQL LIKE filters on musicinfo.
+                $useIndexForArtistTitle = false;
+                $musicIdsFromSearch = null;
             }
         }
 
@@ -327,7 +327,7 @@ class MusicService
             if (! empty($_REQUEST[$bbk])) {
                 $bbs = stripslashes($_REQUEST[$bbk]);
                 if (stripos($bbv, 'id') !== false) {
-                    $browseby .= ' AND m.'.$bbv.' = '.$bbs;
+                    $browseby .= ' AND m.'.$bbv.' = '.(int) $bbs;
                 } else {
                     $browseby .= ' AND m.'.$bbv.' '.'LIKE '.escapeString('%'.$bbs.'%');
                 }
@@ -367,6 +367,8 @@ class MusicService
             'cover' => $cover,
             'genres_id' => $genres_id,
         ]);
+
+        SearchIndexSync::secondary(SecondarySearchIndex::Music, $id);
     }
 
     /**
@@ -429,6 +431,9 @@ class MusicService
                 'cover' => $mus['cover'],
             ]);
         }
+
+        // Query-builder writes fire no model events: index explicitly.
+        SearchIndexSync::secondary(SecondarySearchIndex::Music, (int) $musicId);
 
         if ($musicId) {
             if ($this->echooutput) {

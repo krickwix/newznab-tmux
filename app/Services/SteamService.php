@@ -7,6 +7,7 @@ namespace App\Services;
 use App\Enums\SecondarySearchIndex;
 use App\Facades\Search;
 use App\Models\SteamApp;
+use App\Support\SearchIndexSync;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
@@ -312,7 +313,7 @@ class SteamService
     /**
      * Populate the steam_apps table with the full app list from Steam.
      *
-     * @return list<array<string, mixed>>
+     * @return array{inserted: int, updated: int, skipped: int, errors: int}
      */
     public function populateSteamAppsTable(?callable $progressCallback = null): array
     {
@@ -378,6 +379,9 @@ class SteamService
                             }
                         }
                     }
+
+                    // insert()/insertOrIgnore() fire no model events: index explicitly.
+                    SearchIndexSync::steamApps(array_map('intval', array_column($toInsert, 'appid')));
                 }
 
                 if ($progressCallback !== null) {
