@@ -396,7 +396,9 @@ class GamesService
             if (! empty($_REQUEST[$bbk])) {
                 $bbs = stripslashes($_REQUEST[$bbk]);
                 if ($bbk === 'year') {
-                    $browseBy .= ' AND YEAR (gi.releasedate) '.'LIKE '.escapeString('%'.$bbs.'%');
+                    $browseBy .= ' AND YEAR(gi.releasedate) = '.(int) $bbs;
+                } elseif ($bbk === 'genre') {
+                    $browseBy .= ' AND gi.genres_id = '.(int) $bbs;
                 } else {
                     $browseBy .= ' AND gi.'.$bbv.' '.'LIKE '.escapeString('%'.$bbs.'%');
                 }

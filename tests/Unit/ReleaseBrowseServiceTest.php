@@ -148,4 +148,24 @@ class ReleaseBrowseServiceTest extends TestCase
 
         $this->assertEquals(['searchname', 'desc'], $result);
     }
+
+    public function test_u_sql_treats_null_placeholder_categories_as_unrestricted(): void
+    {
+        $sql = $this->service->uSQL([(object) ['videos_id' => 863, 'categories' => 'NULL']], 'videos_id');
+
+        $this->assertSame('(1=2 OR (r.videos_id = 863) ) ', $sql);
+    }
+
+    public function test_u_sql_keeps_only_integer_category_ids(): void
+    {
+        $sql = $this->service->uSQL([
+            (object) ['videos_id' => 1, 'categories' => '5040|5030) OR (1=1'],
+            (object) ['videos_id' => 2, 'categories' => '5040'],
+        ], 'videos_id');
+
+        $this->assertSame(
+            '(1=2 OR (r.videos_id = 1 AND r.categories_id IN (5040,5030)) OR (r.videos_id = 2 AND r.categories_id = 5040) ) ',
+            $sql
+        );
+    }
 }

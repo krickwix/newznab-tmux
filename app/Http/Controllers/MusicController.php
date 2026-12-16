@@ -82,7 +82,8 @@ class MusicController extends BasePageController
 
         $years = range(1950, date('Y') + 1);
         rsort($years);
-        $year = ($request->has('year') && \in_array($request->input('year'), $years, true)) ? $request->input('year') : '';
+        $yearInput = $request->input('year');
+        $year = is_scalar($yearInput) && \in_array((int) $yearInput, $years, true) ? (int) $yearInput : '';
 
         if ((int) $category === -1) {
             $catname = 'All';
@@ -98,7 +99,7 @@ class MusicController extends BasePageController
         // Build order by URLs
         $orderByUrls = [];
         foreach ($ordering as $orderType) {
-            $orderByUrls['orderby'.$orderType] = url('music/'.($id ?: 'All').'?ob='.$orderType);
+            $orderByUrls['orderby'.$orderType] = url('Audio/'.($id ?: 'All').'?ob='.$orderType);
         }
 
         $this->viewData = array_merge($this->viewData, [

@@ -24,7 +24,7 @@
     <div class="px-6 py-4">
         <!-- Search Filters -->
         <div class="bg-gray-50 dark:bg-gray-900 rounded-lg p-4 mb-6">
-            <form method="get" action="{{ url('/browse/Audio/' . ($categorytitle ?: 'All')) }}">
+            <form method="get" action="{{ url('/Audio/' . ($categorytitle ?: 'All')) }}">
                 <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
                     <!-- Artist Filter -->
                     <div>
@@ -83,7 +83,7 @@
                     <button type="submit" class="px-4 py-2 bg-blue-600 dark:bg-blue-700 text-white rounded-md hover:bg-blue-700 dark:hover:bg-blue-800">
                         <i class="fa fa-search mr-2"></i>Search
                     </button>
-                    <a href="{{ url('/browse/Audio/' . ($categorytitle ?: 'All')) }}" class="px-4 py-2 bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 rounded-md hover:bg-gray-300 dark:hover:bg-gray-600">
+                    <a href="{{ url('/Audio/' . ($categorytitle ?: 'All')) }}" class="px-4 py-2 bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 rounded-md hover:bg-gray-300 dark:hover:bg-gray-600">
                         <i class="fa fa-times mr-2"></i>Clear
                     </a>
                 </div>

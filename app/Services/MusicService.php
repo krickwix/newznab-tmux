@@ -140,13 +140,12 @@ class MusicService
                 stripslashes((string) ($_REQUEST['artist'] ?? '')).' '
                 .stripslashes((string) ($_REQUEST['title'] ?? ''))
             );
-            if ($q === '') {
-                $musicIdsFromSearch = [];
-            } else {
-                $musicIdsFromSearch = Search::searchSecondary(SecondarySearchIndex::Music, $q, 5000)['id'];
-            }
+            $musicIdsFromSearch = $q === '' ? [] : Search::searchSecondary(SecondarySearchIndex::Music, $q, 5000)['id'];
             if ($musicIdsFromSearch === []) {
-                return collect();
+                // The index has no hit (empty, stale or too strict a match):
+                // fall back to the SQL LIKE filters on musicinfo.
+                $useIndexForArtistTitle = false;
+                $musicIdsFromSearch = null;
             }
         }
 
@@ -328,7 +327,7 @@ class MusicService
             if (! empty($_REQUEST[$bbk])) {
                 $bbs = stripslashes($_REQUEST[$bbk]);
                 if (stripos($bbv, 'id') !== false) {
-                    $browseby .= ' AND m.'.$bbv.' = '.$bbs;
+                    $browseby .= ' AND m.'.$bbv.' = '.(int) $bbs;
                 } else {
                     $browseby .= ' AND m.'.$bbv.' '.'LIKE '.escapeString('%'.$bbs.'%');
                 }

@@ -182,14 +182,16 @@ class Video extends Model
 
         $shownameCondition = '';
         if ($showname !== '') {
+            $vids = [];
             if (Search::isAvailable()) {
                 $hits = Search::searchTvShows($showname, 800);
                 $vids = array_values(array_filter(array_map(static fn ($id): int => (int) $id, $hits['id'] ?? [])));
-                if ($vids === []) {
-                    return [];
-                }
+            }
+            if ($vids !== []) {
                 $shownameCondition = 'AND videos.id IN ('.implode(',', $vids).')';
             } else {
+                // No index, or the index has no hit (partial word, title not
+                // yet indexed, query syntax quirk): match on the title column.
                 $shownameCondition = 'AND videos.title LIKE :showname';
                 $params['showname'] = '%'.$showname.'%';
             }

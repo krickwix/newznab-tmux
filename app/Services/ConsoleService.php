@@ -160,13 +160,12 @@ class ConsoleService
                 stripslashes((string) ($_REQUEST['title'] ?? '')).' '
                 .stripslashes((string) ($_REQUEST['platform'] ?? ''))
             );
-            if ($q === '') {
-                $consoleIdsFromSearch = [];
-            } else {
-                $consoleIdsFromSearch = Search::searchSecondary(SecondarySearchIndex::Console, $q, 5000)['id'];
-            }
+            $consoleIdsFromSearch = $q === '' ? [] : Search::searchSecondary(SecondarySearchIndex::Console, $q, 5000)['id'];
             if ($consoleIdsFromSearch === []) {
-                return collect();
+                // The index has no hit (empty, stale or too strict a match):
+                // fall back to the SQL LIKE filters on consoleinfo.
+                $useIndexForTitlePlatform = false;
+                $consoleIdsFromSearch = null;
             }
         }
 

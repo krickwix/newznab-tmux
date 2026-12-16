@@ -51,7 +51,8 @@ class GamesController extends BasePageController
 
         $years = range(1903, date('Y') + 1);
         rsort($years);
-        $year = ($request->has('year') && \in_array($request->input('year'), $years, true)) ? $request->input('year') : '';
+        $yearInput = $request->input('year');
+        $year = is_scalar($yearInput) && \in_array((int) $yearInput, $years, true) ? (int) $yearInput : '';
 
         $genre = ($request->has('genre') && isset($tmpgnr[$request->input('genre')])) ? $request->input('genre') : '';
 
