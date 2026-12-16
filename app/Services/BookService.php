@@ -136,13 +136,12 @@ class BookService
                 stripslashes((string) ($_REQUEST['author'] ?? '')).' '
                 .stripslashes((string) ($_REQUEST['title'] ?? ''))
             );
-            if ($q === '') {
-                $bookIdsFromSearch = [];
-            } else {
-                $bookIdsFromSearch = Search::searchSecondary(SecondarySearchIndex::Books, $q, 5000)['id'];
-            }
+            $bookIdsFromSearch = $q === '' ? [] : Search::searchSecondary(SecondarySearchIndex::Books, $q, 5000)['id'];
             if ($bookIdsFromSearch === []) {
-                return collect();
+                // The index has no hit (empty, stale or too strict a match):
+                // fall back to the SQL LIKE filters on bookinfo.
+                $useIndexForAuthorTitle = false;
+                $bookIdsFromSearch = null;
             }
         }
 

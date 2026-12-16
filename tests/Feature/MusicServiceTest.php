@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Tests\Feature;
 
+use App\Enums\SecondarySearchIndex;
+use App\Facades\Search;
 use App\Models\Category;
 use App\Services\MusicService;
 use Illuminate\Contracts\Console\Kernel;
@@ -76,6 +78,8 @@ class MusicServiceTest extends TestCase
 
     protected function tearDown(): void
     {
+        $_REQUEST = [];
+
         if ($this->databasePath !== '' && file_exists($this->databasePath)) {
             unlink($this->databasePath);
         }
@@ -129,6 +133,82 @@ class MusicServiceTest extends TestCase
         $this->assertSame(1, (int) $results[0]->_totalcount);
         $this->assertCount(1, $results[0]->releases);
         $this->assertSame('Test Artist - No Cover Album', $results[0]->releases[0]->searchname);
+    }
+
+    public function test_artist_filter_falls_back_to_sql_when_the_search_index_has_no_hit(): void
+    {
+        $this->seedTwoAlbums();
+        Search::shouldReceive('isAvailable')->andReturn(true);
+        Search::shouldReceive('searchSecondary')
+            ->once()
+            ->with(SecondarySearchIndex::Music, 'Monkeys', 5000)
+            ->andReturn(['id' => [], 'data' => []]);
+
+        $_REQUEST = ['artist' => 'Monkeys'];
+        $results = (new MusicService)->getMusicRange(1, [Category::MUSIC_ROOT], 0, 20, '', []);
+
+        $this->assertCount(1, $results);
+        $this->assertSame('AM', $results[0]->title);
+    }
+
+    public function test_artist_filter_uses_search_index_hits_when_present(): void
+    {
+        $this->seedTwoAlbums();
+        Search::shouldReceive('isAvailable')->andReturn(true);
+        Search::shouldReceive('searchSecondary')
+            ->once()
+            ->andReturn(['id' => [11], 'data' => []]);
+
+        $_REQUEST = ['artist' => 'anything'];
+        $results = (new MusicService)->getMusicRange(1, [Category::MUSIC_ROOT], 0, 20, '', []);
+
+        $this->assertCount(1, $results);
+        $this->assertSame('Best Of', $results[0]->title);
+    }
+
+    public function test_genre_filter_is_bound_as_an_integer(): void
+    {
+        $this->seedTwoAlbums();
+        Search::shouldReceive('isAvailable')->andReturn(false);
+
+        $_REQUEST = ['genre' => '21 OR 1=1'];
+        $results = (new MusicService)->getMusicRange(1, [Category::MUSIC_ROOT], 0, 20, '', []);
+
+        $this->assertCount(1, $results);
+        $this->assertSame('AM', $results[0]->title);
+    }
+
+    private function seedTwoAlbums(): void
+    {
+        DB::table('usenet_groups')->insert(['id' => 1, 'name' => 'alt.binaries.music']);
+        foreach ([[10, 'AM', 'Arctic Monkeys', 21], [11, 'Best Of', 'Roy Buchanan', 1]] as [$id, $title, $artist, $genre]) {
+            DB::table('musicinfo')->insert([
+                'id' => $id,
+                'title' => $title,
+                'asin' => 'album-'.$id,
+                'artist' => $artist,
+                'year' => '2013',
+                'cover' => 1,
+                'genres_id' => $genre,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+            DB::table('releases')->insert([
+                'id' => 100 + $id,
+                'name' => 'rel-'.$id,
+                'searchname' => $artist.' - '.$title,
+                'groups_id' => 1,
+                'size' => 123456,
+                'postdate' => now(),
+                'adddate' => now(),
+                'guid' => str_repeat((string) ($id % 10), 40),
+                'leftguid' => (string) ($id % 10),
+                'categories_id' => Category::MUSIC_MP3,
+                'musicinfo_id' => $id,
+                'passwordstatus' => 0,
+                'nzb_guid' => 'test',
+            ]);
+        }
     }
 
     private function setEnvironmentValue(string $key, ?string $value): void

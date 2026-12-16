@@ -114,7 +114,11 @@ class MusicControllerTest extends TestCase
             'year' => '',
         ])
             ->assertSee('/covers/music/10.jpg', false)
-            ->assertDontSee('/covers/music/1"', false);
+            ->assertDontSee('/covers/music/1"', false)
+            // The filter form must submit to the cover browser (MusicController),
+            // not to the generic /browse list that ignores artist/title/genre/year.
+            ->assertSee('action="'.url('/Audio/All').'"', false)
+            ->assertDontSee(url('/browse/Audio/All'), false);
     }
 
     private function createSchema(): void
