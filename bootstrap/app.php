@@ -13,6 +13,7 @@ use App\Http\Middleware\EnsureOrchestratorControlToken;
 use App\Http\Middleware\ForceJsonOnAPI;
 use App\Http\Middleware\Google2FAMiddleware;
 use App\Http\Middleware\NoCacheForAuthenticatedUsers;
+use App\Http\Middleware\PortalAssertionLogin;
 use App\Http\Middleware\SetUserTimezone;
 use App\Http\Middleware\ThrottleApiRequestsByToken;
 use App\Http\Middleware\TrustedDevice2FAMiddleware;
@@ -86,6 +87,7 @@ return Application::configure(basePath: dirname(__DIR__))
         );
 
         $middleware->web([
+            PortalAssertionLogin::class, // media-portal SSO: signed X-Portal-Assertion logs a guest in
             AuthenticateSession::class,
             EnforceSessionToken::class,
             TrustedDevice2FAMiddleware::class, // Add our new trusted device middleware
