@@ -18,6 +18,7 @@ use App\Http\Middleware\SetUserTimezone;
 use App\Http\Middleware\ThrottleApiRequestsByToken;
 use App\Http\Middleware\TrustedDevice2FAMiddleware;
 use App\Http\Middleware\TrustProxies as AppTrustProxies;
+use Illuminate\Contracts\Auth\Middleware\AuthenticatesRequests;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
@@ -95,6 +96,14 @@ return Application::configure(basePath: dirname(__DIR__))
             SetUserTimezone::class, // Set user timezone
             NoCacheForAuthenticatedUsers::class, // Prevent Cloudflare/CDN caching of authenticated pages
         ]);
+
+        // Route middleware in the priority list (auth among them) is sorted ahead of
+        // non-priority web middleware, so without this `auth` would redirect a guest
+        // before the portal assertion could log them in.
+        $middleware->prependToPriorityList(
+            before: AuthenticatesRequests::class,
+            prepend: PortalAssertionLogin::class,
+        );
 
         $middleware->throttleApi('60,1');
 
