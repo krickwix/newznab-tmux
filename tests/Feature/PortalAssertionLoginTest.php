@@ -68,6 +68,22 @@ final class PortalAssertionLoginTest extends TestCase
         });
     }
 
+    #[Test]
+    public function the_assertion_logs_in_before_auth_middleware_redirects_a_guest(): void
+    {
+        $this->user();
+        Route::middleware(['web', 'auth'])->get('/__portal-sso-auth-probe', fn () => response()->json([
+            'user' => Auth::user()?->username,
+        ]));
+
+        $this->withHeader('X-Portal-Assertion', $this->assertion())
+            ->getJson('/__portal-sso-auth-probe')
+            ->assertOk()
+            ->assertJson(['user' => 'admin']);
+
+        $this->getJson('/__portal-sso-auth-probe')->assertOk();
+    }
+
     private function user(string $username = 'admin'): User
     {
         $user = new User;
