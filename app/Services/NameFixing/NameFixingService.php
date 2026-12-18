@@ -679,7 +679,17 @@ class NameFixingService
 
     private function freshHashedFileSignature(string $name, string $size, string $crc32): string
     {
-        return hash('sha256', json_encode([$name, $size, $crc32], JSON_THROW_ON_ERROR));
+        // A junk file name can hold bytes that are not valid UTF-8 (release 733546,
+        // 2026-12-18), and json_encode throws on them, which stopped the whole
+        // hashed-fixnames lane on every restart. Valid values must encode exactly as
+        // before, because these signatures are compared with markers already in the
+        // cache, so only an invalid value is replaced, by a tagged hex form.
+        $parts = array_map(
+            static fn (string $value): string => mb_check_encoding($value, 'UTF-8') ? $value : 'hex:'.bin2hex($value),
+            [$name, $size, $crc32],
+        );
+
+        return hash('sha256', json_encode($parts, JSON_THROW_ON_ERROR));
     }
 
     protected function freshHashedEligibleRelease(int $releaseId): ?Release
